@@ -39,3 +39,8 @@ pip install git+https://github.com/valhalla-technology/OOps
   url    = {https://github.com/valhalla-technology/OOps},
 }
 ```
+
+## License
+
+OOps code and documentation are available under the [MIT License](license.md).
+See our [Privacy Notice](privacy.md).

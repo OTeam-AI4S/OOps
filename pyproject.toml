@@ -1,7 +1,7 @@
 [build-system]
 build-backend = "setuptools.build_meta"
 requires = [
-  "setuptools",
+  "setuptools>=77",
   "setuptools-scm",
 ]
 
@@ -16,6 +16,8 @@ keywords = [
   "protein",
   "rna",
 ]
+license = "MIT"
+license-files = [ "license.md", "license.zh.md", "privacy.md", "privacy.zh.md" ]
 maintainers = [
   { name = "Zhiyuan Chen", email = "z@valtech.ai" },
 ]
