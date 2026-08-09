@@ -7,10 +7,14 @@ from __future__ import annotations
 from ._edition import _warn_internal_users
 from ._errors import OOpsUnsupportedError
 from ._version import __version__
+from .runtime import float32_dot_precision, get_float32_dot_precision, set_float32_dot_precision
 
 _warn_internal_users()
 
 __all__ = [
     "OOpsUnsupportedError",
     "__version__",
+    "float32_dot_precision",
+    "get_float32_dot_precision",
+    "set_float32_dot_precision",
 ]
