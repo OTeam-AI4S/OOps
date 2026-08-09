@@ -11,6 +11,7 @@ from .atom.layout import AtomTokenLayout, validate_atom_to_token
 from .atom.transfer.atom_to_token_mean import atom_to_token_mean
 from .atom.transfer.token_to_atom_broadcast import token_to_atom_broadcast
 from .atom.window.token_pair_to_atom_window_gather import token_pair_to_atom_window_gather
+from .equivariant.spherical_harmonics.spherical_harmonics import spherical_harmonics
 from .equivariant.tensor_product.instructions import TensorProductInstruction, degree_dimension
 from .equivariant.tensor_product.weighted_tensor_product import weighted_tensor_product
 from .feedforward.transition.transition import transition
@@ -51,6 +52,7 @@ __all__ = [
     "segment_sum_csr",
     "set_float32_dot_precision",
     "smooth_lddt_loss",
+    "spherical_harmonics",
     "token_pair_to_atom_window_gather",
     "token_to_atom_broadcast",
     "transition",
