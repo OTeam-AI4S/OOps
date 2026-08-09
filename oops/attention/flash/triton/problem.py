@@ -52,7 +52,9 @@ def empty_attention_gradient(
     )
 
 
-def zero_attention_gradient(operand: Tensor) -> Tensor:
+def zero_attention_gradient(operand: Tensor, out: Tensor | None = None) -> Tensor:
+    if out is not None:
+        return out.zero_()
     return torch.zeros((), device=operand.device, dtype=operand.dtype).expand(operand.shape)
 
 

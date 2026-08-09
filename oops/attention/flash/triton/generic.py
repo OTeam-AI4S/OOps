@@ -241,10 +241,14 @@ def run_attention_backward(
     with attention_launch_context(backend.operator, query.device, "backward"):
         if prepared is None and (query.numel() == 0 or key.numel() == 0):
             return (
-                zero_attention_gradient(query) if need_grad_query else None,
-                zero_attention_gradient(key) if need_grad_key else None,
-                zero_attention_gradient(value) if need_grad_value else None,
-                zero_attention_gradient(bias) if bias is not None and need_grad_bias else None,
+                zero_attention_gradient(query, qkv_out[0]) if need_grad_query else None,
+                zero_attention_gradient(key, qkv_out[1]) if need_grad_key else None,
+                zero_attention_gradient(value, qkv_out[2]) if need_grad_value else None,
+                (
+                    zero_attention_gradient(bias, bias_out)
+                    if bias is not None and need_grad_bias and final_bias_store
+                    else None
+                ),
             )
         zero_query = scale == 0.0 and need_grad_query
         zero_key = scale == 0.0 and need_grad_key
@@ -252,32 +256,20 @@ def run_attention_backward(
         need_grad_key = need_grad_key and not zero_key
         wants_bias_gradient = need_grad_bias and attention_bias_modifies_probabilities(bias)
         zero_bias_gradient = bias is not None and need_grad_bias and not wants_bias_gradient
-        if zero_bias_gradient and not (need_grad_query or need_grad_key or need_grad_value):
+        grad_bias: Tensor | None = None
+        if zero_bias_gradient and final_bias_store:
             assert bias is not None
-            if not accumulate_bias:
-                dst = bias_out if final_bias_store and bias_out is not None else bias_accum
-                if dst is not None:
-                    dst.zero_()
-            return (
-                attention_score_result(query, contiguous=contiguous, zero=True) if zero_query else None,
-                attention_score_result(key, contiguous=contiguous, zero=True) if zero_key else None,
-                None,
-                (
-                    bias_out
-                    if final_bias_store and bias_out is not None
-                    else torch.zeros_like(bias, memory_format=torch.contiguous_format)
-                ),
-            )
+            grad_bias = _zero_score_gradient(bias, bias_out, contiguous=True)
         needs_delta = need_grad_query or need_grad_key or wants_bias_gradient
-        if (zero_query or zero_key) and not (needs_delta or need_grad_value):
-            if not contiguous:
+        if (zero_query or zero_key or zero_bias_gradient) and not (needs_delta or need_grad_value):
+            if not contiguous and not zero_bias_gradient:
                 scalar = torch.empty((), device=query.device, dtype=query.dtype)
                 query, key = scalar.expand(query.shape), scalar.expand(key.shape)
             return (
-                attention_score_result(query, contiguous=contiguous, zero=True) if zero_query else None,
-                attention_score_result(key, contiguous=contiguous, zero=True) if zero_key else None,
+                _zero_score_gradient(query, qkv_out[0], contiguous=contiguous) if zero_query else None,
+                _zero_score_gradient(key, qkv_out[1], contiguous=contiguous) if zero_key else None,
                 None,
-                None,
+                grad_bias,
             )
         originals = (query, key, value, mask, bias)
         query, key, value = resolve_attention_qkv(query, key, value, scale, read_value=needs_delta)
@@ -531,7 +523,6 @@ def run_attention_backward(
             )
 
         # Fixed stage 4: grad_bias computes all bias gradients in 1 deterministic Triton kernel launch.
-        grad_bias: Tensor | None = None
         if wants_bias_gradient:
             assert bias is not None
             assert delta is not None
@@ -648,23 +639,18 @@ def run_attention_backward(
                 warmup=False,
             )
 
-        if zero_bias_gradient:
-            assert bias is not None
-            if not accumulate_bias:
-                dst = bias_out if final_bias_store and bias_out is not None else bias_accum
-                if dst is not None:
-                    dst.zero_()
-                    grad_bias = dst
-                else:
-                    grad_bias = torch.zeros_like(bias, memory_format=torch.contiguous_format)
-            else:
-                grad_bias = bias_out if final_bias_store and bias_out is not None else bias_accum
         return (
-            attention_score_result(query, contiguous=contiguous, zero=True) if zero_query else grad_query,
-            attention_score_result(key, contiguous=contiguous, zero=True) if zero_key else grad_key,
+            _zero_score_gradient(query, qkv_out[0], contiguous=contiguous) if zero_query else grad_query,
+            _zero_score_gradient(key, qkv_out[1], contiguous=contiguous) if zero_key else grad_key,
             grad_value,
             grad_bias,
         )
+
+
+def _zero_score_gradient(operand: Tensor, out: Tensor | None, *, contiguous: bool) -> Tensor:
+    if out is not None:
+        return out.zero_()
+    return attention_score_result(operand, contiguous=contiguous, zero=True)
 
 
 def _forward_plan(

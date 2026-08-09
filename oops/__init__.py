@@ -12,6 +12,7 @@ from .atom.transfer.atom_to_token_mean import atom_to_token_mean
 from .atom.transfer.token_to_atom_broadcast import token_to_atom_broadcast
 from .atom.window.token_pair_to_atom_window_gather import token_pair_to_atom_window_gather
 from .attention.gate.gate_attention_output import gate_attention_output
+from .attention.pair_bias.gated_pair_bias_attention import gated_pair_bias_attention
 from .attention.pair_bias.pair_bias_attention import pair_bias_attention
 from .equivariant.clebsch_gordan import clebsch_gordan
 from .equivariant.se3_basis.se3_basis import se3_basis
@@ -52,6 +53,7 @@ __all__ = [
     "factorized_linear",
     "float32_dot_precision",
     "gate_attention_output",
+    "gated_pair_bias_attention",
     "get_float32_dot_precision",
     "layer_norm",
     "norm_projection",
