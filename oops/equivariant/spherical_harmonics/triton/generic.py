@@ -34,19 +34,7 @@ from .profiles import SPHERICAL_HARMONICS_SCHEDULE
 from .schedule import SphericalHarmonicsPlan, SphericalHarmonicsProblem
 
 _SPHERICAL_HARMONICS_NORMALIZATIONS = {"integral": 0, "component": 1, "norm": 2}
-
-
-def coordinate_strides(vectors: Tensor) -> tuple[int, int] | None:
-    return None if vectors.is_contiguous() else (vectors.stride(0), vectors.stride(1))
-
-
-def _prepare_rows(value: Tensor, rows: int) -> tuple[Tensor, tuple[int, int] | None, tuple[int, ...], tuple[int, ...]]:
-    if value.is_contiguous():
-        return value, None, (), ()
-    if can_collapse_as_view(value, 0, value.ndim - 1):
-        flat = value.reshape(rows, value.shape[-1])
-        return flat, (flat.stride(0), flat.stride(1)), (), ()
-    return value, (0, value.stride(-1)), value.shape[:-1], value.stride()[:-1]
+_SUPPORTED_CUDA_DTYPES = (*STANDARD_FLOAT_DTYPES, torch.float64)
 
 
 def _spherical_harmonics_backward(
@@ -61,7 +49,7 @@ def _spherical_harmonics_backward(
     r"""Return the vector VJP for the supplied harmonics plan.
 
     vectors is strided CUDA storage shaped (..., 3).
-    upstream has shape (..., (lmax + 1)**2) and activation or float32 dtype.
+    upstream has shape (..., (lmax + 1)**2) and activation, float32, or float64 dtype.
     The plan describes these vectors. The result has the vectors' shape and dtype;
     inputs are not mutated.
     """
@@ -69,6 +57,7 @@ def _spherical_harmonics_backward(
         num_vectors = int(vectors.numel() // 3)
         if num_vectors == 0:
             return empty_contiguous(vectors.shape, device=vectors.device, dtype=vectors.dtype)
+        double = vectors.dtype == torch.float64
         grad_vectors = torch.empty_like(vectors, memory_format=torch.contiguous_format)
         vectors, strides, row_shape, row_strides = _prepare_rows(vectors, num_vectors)
         upstream, grad_strides, grad_row_shape, grad_row_strides = _prepare_rows(upstream, num_vectors)
@@ -92,6 +81,7 @@ def _spherical_harmonics_backward(
             upstream.is_neg(),
             grad_row_shape,
             grad_row_strides,
+            double,
             num_warps=plan.num_warps,
         )
         return grad_vectors
@@ -100,7 +90,7 @@ def _spherical_harmonics_backward(
 def supports_spherical_harmonics(vectors: Tensor, lmax: int, *, normalization: str) -> bool:
     return (
         vectors.is_cuda
-        and vectors.dtype in STANDARD_FLOAT_DTYPES
+        and vectors.dtype in _SUPPORTED_CUDA_DTYPES
         and vectors.dim() >= 1
         and vectors.shape[-1] == 3
         and vectors.layout is torch.strided
@@ -115,13 +105,21 @@ def prepare_spherical_harmonics(vectors: Tensor, lmax: int, *, normalization: st
     return _prepared_spherical_harmonics_plan(vectors.numel() // 3, lmax, vectors.dtype)
 
 
+def _prepare_rows(value: Tensor, rows: int) -> tuple[Tensor, tuple[int, int] | None, tuple[int, ...], tuple[int, ...]]:
+    if value.is_contiguous():
+        return value, None, (), ()
+    if can_collapse_as_view(value, 0, value.ndim - 1):
+        flat = value.reshape(rows, value.shape[-1])
+        return flat, (flat.stride(0), flat.stride(1)), (), ()
+    return value, (0, value.stride(-1)), value.shape[:-1], value.stride()[:-1]
+
+
 @lru_cache(maxsize=1024)
 def _prepared_spherical_harmonics_plan(
     num_vectors: int,
     lmax: int,
     dtype: torch.dtype,
 ) -> SphericalHarmonicsPlan:
-
     return SPHERICAL_HARMONICS_SCHEDULE.resolve(SphericalHarmonicsProblem(num_vectors, lmax, dtype))
 
 
@@ -138,6 +136,7 @@ def _spherical_harmonics_forward_impl(
     with cuda_device_context(vectors.device):
         num_vectors = int(vectors.numel() // 3)
         dtype = vectors.dtype if output_dtype is None else output_dtype
+        double = vectors.dtype == torch.float64 or dtype == torch.float64
         if plan is None:
             plan = SPHERICAL_HARMONICS_SCHEDULE.resolve(SphericalHarmonicsProblem(num_vectors, lmax, dtype))
         shape = (*vectors.shape[:-1], plan.coeffs)
@@ -165,6 +164,7 @@ def _spherical_harmonics_forward_impl(
             vectors.is_neg(),
             row_shape,
             row_strides,
+            double,
             num_warps=plan.num_warps,
         )
         return out
