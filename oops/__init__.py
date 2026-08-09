@@ -48,6 +48,7 @@ from .normalization.adaptive_layer_norm.adaptive_layer_norm import adaptive_laye
 from .normalization.layer_norm.layer_norm import layer_norm
 from .pair.factorized_linear.factorized_linear import factorized_linear
 from .pair.norm_projection.norm_projection import norm_projection
+from .pair.triangle_multiplication.triangle_multiplication import triangle_multiplication
 from .sparse.csr import CSRGraph, regular_csr_graph, validate_csr_metadata
 from .sparse.segment.segment_softmax_csr import segment_softmax_csr
 from .sparse.segment.segment_sum_csr import segment_sum_csr
@@ -84,6 +85,7 @@ __all__ = [
     "token_pair_to_atom_window_gather",
     "token_to_atom_broadcast",
     "transition",
+    "triangle_multiplication",
     "validate_atom_to_token",
     "validate_csr_metadata",
     "weighted_tensor_product",
