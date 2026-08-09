@@ -11,6 +11,7 @@ from .feedforward.transition.transition import transition
 from .normalization.adaptive_layer_norm.adaptive_layer_norm import adaptive_layer_norm
 from .normalization.layer_norm.layer_norm import layer_norm
 from .pair.factorized_linear.factorized_linear import factorized_linear
+from .pair.norm_projection.norm_projection import norm_projection
 from .runtime import float32_dot_precision, get_float32_dot_precision, set_float32_dot_precision
 
 _warn_internal_users()
@@ -23,6 +24,7 @@ __all__ = [
     "float32_dot_precision",
     "get_float32_dot_precision",
     "layer_norm",
+    "norm_projection",
     "set_float32_dot_precision",
     "transition",
 ]
