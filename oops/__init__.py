@@ -7,6 +7,7 @@ from __future__ import annotations
 from ._edition import _warn_internal_users
 from ._errors import OOpsUnsupportedError
 from ._version import __version__
+from .feedforward.transition.transition import transition
 from .normalization.adaptive_layer_norm.adaptive_layer_norm import adaptive_layer_norm
 from .normalization.layer_norm.layer_norm import layer_norm
 from .runtime import float32_dot_precision, get_float32_dot_precision, set_float32_dot_precision
@@ -21,4 +22,5 @@ __all__ = [
     "get_float32_dot_precision",
     "layer_norm",
     "set_float32_dot_precision",
+    "transition",
 ]
