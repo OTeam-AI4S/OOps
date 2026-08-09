@@ -25,6 +25,7 @@ from ._edition import _warn_internal_users
 from ._errors import OOpsUnsupportedError
 from ._version import __version__
 from .atom.layout import AtomTokenLayout, validate_atom_to_token
+from .atom.transfer.atom_to_token_mean import atom_to_token_mean
 from .atom.transfer.token_to_atom_broadcast import token_to_atom_broadcast
 from .atom.window.token_pair_to_atom_window_gather import token_pair_to_atom_window_gather
 from .feedforward.transition.transition import transition
@@ -44,6 +45,7 @@ __all__ = [
     "OOpsUnsupportedError",
     "__version__",
     "adaptive_layer_norm",
+    "atom_to_token_mean",
     "factorized_linear",
     "layer_norm",
     "norm_projection",
