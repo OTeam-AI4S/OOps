@@ -28,6 +28,7 @@ from .feedforward.transition.transition import transition
 from .normalization.adaptive_layer_norm.adaptive_layer_norm import adaptive_layer_norm
 from .normalization.layer_norm.layer_norm import layer_norm
 from .pair.factorized_linear.factorized_linear import factorized_linear
+from .pair.norm_projection.norm_projection import norm_projection
 
 _warn_internal_users()
 
@@ -37,5 +38,6 @@ __all__ = [
     "adaptive_layer_norm",
     "factorized_linear",
     "layer_norm",
+    "norm_projection",
     "transition",
 ]
