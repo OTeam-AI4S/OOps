@@ -42,6 +42,7 @@ dynamic = [
   "version",
 ]
 dependencies = [
+  "danling>=0.4.11",
   "torch>=2.13",
   "triton",
 ]
