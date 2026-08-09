@@ -29,6 +29,7 @@ from .atom.transfer.atom_to_token_mean import atom_to_token_mean
 from .atom.transfer.token_to_atom_broadcast import token_to_atom_broadcast
 from .atom.window.token_pair_to_atom_window_gather import token_pair_to_atom_window_gather
 from .feedforward.transition.transition import transition
+from .losses.cross_entropy.cross_entropy import cross_entropy
 from .msa.outer_product_mean.outer_product_mean import outer_product_mean
 from .msa.pair_weighted_average.pair_weighted_average import pair_weighted_average
 from .normalization.adaptive_layer_norm.adaptive_layer_norm import adaptive_layer_norm
@@ -48,6 +49,7 @@ __all__ = [
     "__version__",
     "adaptive_layer_norm",
     "atom_to_token_mean",
+    "cross_entropy",
     "factorized_linear",
     "layer_norm",
     "norm_projection",
