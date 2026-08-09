@@ -26,7 +26,25 @@ import triton.language as tl
 
 from oops.core.triton import keyed_scan_add, negate_float_bits
 
-from .indexing import feature_storage_offset, load_csr_features, load_row_offset, row_for_edge
+from .indexing import bounded_edge_offset, feature_storage_offset, load_csr_features, load_row_offset, row_for_edge
+
+
+@triton.jit
+def long_start_bucket(offsets_ptr, num_edges, num_segments, bucket, threshold: tl.constexpr):
+    # A qualifying row belongs to the bucket floor(start / threshold).
+    edge = (bucket + 1) * threshold - 1
+    low = tl.full((), 0, tl.int64)
+    high = tl.cast(num_segments, tl.int64)
+    while low + 1 < high:
+        middle = (low + high) // 2
+        offset = bounded_edge_offset(tl.load(offsets_ptr + middle), num_edges)
+        take_right = offset <= edge
+        low = tl.where(take_right, middle, low)
+        high = tl.where(take_right, high, middle)
+    start = bounded_edge_offset(tl.load(offsets_ptr + low), num_edges)
+    stop = bounded_edge_offset(tl.load(offsets_ptr + low + 1), num_edges)
+    active = (stop - start >= threshold) & (start // threshold == bucket)
+    return low, start, stop, active
 
 
 @triton.jit

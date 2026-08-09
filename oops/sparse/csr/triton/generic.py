@@ -58,7 +58,6 @@ def _supports_reduction_layout(values: Tensor, row_offsets: Tensor) -> bool:
 
 def _rows_per_edge(per_segment: Tensor, segment_ids: Tensor, inferred_segments: int) -> Tensor:
     r"""Uncovered edges and trailing empty segments contribute zero."""
-
     covered = per_segment.narrow(0, 0, inferred_segments)
     padded = torch.cat((covered, covered.new_zeros((1, *covered.shape[1:]))))
     return padded.index_select(0, segment_ids)
@@ -85,8 +84,59 @@ def _sum_csr_ordered_products(
     rows: int,
     channels: int,
 ) -> Tensor:
-    # Each coefficient multiplies a contiguous channel group in its edge row.
     return _run_sum_csr(values, row_offsets, rows, rows, edge_order, coefficients, channels)
+
+
+def _sum_backward_csr(
+    grad_out: Tensor, row_offsets: Tensor, num_edges: int, inferred_segments: int, segment_ids: Tensor | None = None
+) -> Tensor:
+    ids = segment_ids if segment_ids is not None and segment_ids.layout is torch.strided else None
+    shape = (num_edges, *grad_out.shape[1:])
+    features = _flat_features(grad_out)
+    if num_edges == 0 or features == 0:
+        return empty_contiguous(shape, device=grad_out.device, dtype=grad_out.dtype)
+    if inferred_segments == 0:
+        return torch.zeros(shape, device=grad_out.device, dtype=grad_out.dtype)
+    plan = resolve_sum_scan_plan(
+        num_edges,
+        features,
+        8 if grad_out.dtype == torch.float64 else 4,
+        cuda_device_caps(grad_out.device).resources.multiprocessor_count,
+    )
+    with cuda_device_context(grad_out.device):
+        result = torch.empty(shape, device=grad_out.device, dtype=grad_out.dtype)
+        for feature_base in range(0, features, plan.wave_features):
+            feature_grid = (
+                min(plan.wave_features, features - feature_base) + plan.block_features - 1
+            ) // plan.block_features
+            for chunk_base in range(0, plan.chunks, plan.wave_chunks):
+                kernel._sum_gather_backward.run(
+                    grad_out,
+                    row_offsets,
+                    result,
+                    num_edges,
+                    inferred_segments,
+                    features,
+                    feature_base,
+                    chunk_base,
+                    grad_out.stride(0),
+                    tuple(grad_out.shape[1:]),
+                    tuple(grad_out.stride()[1:]),
+                    grad_out.is_neg(),
+                    row_offsets.is_neg(),
+                    row_offsets.stride(0),
+                    inferred_segments.bit_length(),
+                    plan.block_edges,
+                    plan.block_features,
+                    feature_grid,
+                    ids,
+                    1 if ids is None else ids.stride(0),
+                    ids is not None and ids.is_neg(),
+                    grid=(min(plan.wave_chunks, plan.chunks - chunk_base) * feature_grid,),
+                    warmup=False,
+                    num_warps=4,
+                )
+        return result
 
 
 def _run_sum_csr(
@@ -191,55 +241,3 @@ def _run_sum_csr(
                         num_warps=4,
                     )
         return out
-
-
-def _sum_backward_csr(
-    grad_out: Tensor, row_offsets: Tensor, num_edges: int, inferred_segments: int, segment_ids: Tensor | None = None
-) -> Tensor:
-    ids = segment_ids if segment_ids is not None and segment_ids.layout is torch.strided else None
-    shape = (num_edges, *grad_out.shape[1:])
-    features = _flat_features(grad_out)
-    if num_edges == 0 or features == 0:
-        return empty_contiguous(shape, device=grad_out.device, dtype=grad_out.dtype)
-    if inferred_segments == 0:
-        return torch.zeros(shape, device=grad_out.device, dtype=grad_out.dtype)
-    plan = resolve_sum_scan_plan(
-        num_edges,
-        features,
-        8 if grad_out.dtype == torch.float64 else 4,
-        cuda_device_caps(grad_out.device).resources.multiprocessor_count,
-    )
-    with cuda_device_context(grad_out.device):
-        result = torch.empty(shape, device=grad_out.device, dtype=grad_out.dtype)
-        for feature_base in range(0, features, plan.wave_features):
-            feature_grid = (
-                min(plan.wave_features, features - feature_base) + plan.block_features - 1
-            ) // plan.block_features
-            for chunk_base in range(0, plan.chunks, plan.wave_chunks):
-                kernel._sum_gather_backward.run(
-                    grad_out,
-                    row_offsets,
-                    result,
-                    num_edges,
-                    inferred_segments,
-                    features,
-                    feature_base,
-                    chunk_base,
-                    grad_out.stride(0),
-                    tuple(grad_out.shape[1:]),
-                    tuple(grad_out.stride()[1:]),
-                    grad_out.is_neg(),
-                    row_offsets.is_neg(),
-                    row_offsets.stride(0),
-                    inferred_segments.bit_length(),
-                    plan.block_edges,
-                    plan.block_features,
-                    feature_grid,
-                    ids,
-                    1 if ids is None else ids.stride(0),
-                    ids is not None and ids.is_neg(),
-                    grid=(min(plan.wave_chunks, plan.chunks - chunk_base) * feature_grid,),
-                    warmup=False,
-                    num_warps=4,
-                )
-        return result

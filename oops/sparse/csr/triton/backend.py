@@ -22,10 +22,14 @@
 from __future__ import annotations
 
 from . import generic as _generic
+from . import ordered as _ordered
 
 _SUPPORTED_DTYPES = _generic._SUPPORTED_DTYPES
 supports_reduction_layout = _generic._supports_reduction_layout
 rows_per_edge = _generic._rows_per_edge
 flat_features = _generic._flat_features
 sum_csr = _generic._sum_csr
+sum_csr_ordered_products = _generic._sum_csr_ordered_products
 sum_backward_csr = _generic._sum_backward_csr
+
+sum_indexed_ordered_products = _ordered._sum_indexed_ordered_products
