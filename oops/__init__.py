@@ -12,6 +12,7 @@ from .atom.transfer.atom_to_token_mean import atom_to_token_mean
 from .atom.transfer.token_to_atom_broadcast import token_to_atom_broadcast
 from .atom.window.token_pair_to_atom_window_gather import token_pair_to_atom_window_gather
 from .equivariant.clebsch_gordan import clebsch_gordan
+from .equivariant.se3_basis.se3_basis import se3_basis
 from .equivariant.spherical_harmonics.spherical_harmonics import spherical_harmonics
 from .equivariant.tensor_product.instructions import TensorProductInstruction, degree_dimension
 from .equivariant.tensor_product.weighted_tensor_product import weighted_tensor_product
@@ -50,6 +51,7 @@ __all__ = [
     "outer_product_mean",
     "pair_weighted_average",
     "regular_csr_graph",
+    "se3_basis",
     "segment_softmax_csr",
     "segment_sum_csr",
     "set_float32_dot_precision",
