@@ -1,0 +1,230 @@
+# OOps
+# Copyright (C) 2026-Present  Valhalla Technology
+
+# This file is part of OOps.
+
+# OOps is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# any later version.
+
+# OOps is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+# For additional terms and clarifications, please refer to our License FAQ at:
+# <https://oops.valtech.ai/about/license-faq/>.
+
+r"""Runtime support used by public operator dispatch and caches."""
+
+from __future__ import annotations
+
+from .autograd import (
+    autograd_function_active,
+    disable_functorch,
+    empty_with_dependencies,
+    forward_mode_active,
+    functorch_transforms_active,
+    has_forward_mode_tangent,
+    independent_grad_views,
+    native_autograd,
+    needs_grad,
+    plain_tensor_call,
+    require_no_forward_mode,
+    tensors_require_grad,
+    unwrap_functorch_tensor,
+    zeros_with_dependency,
+)
+from .cache import (
+    MetadataCache,
+    TensorMetadataKey,
+    tensor_metadata_key,
+)
+from .cuda import (
+    CUDA_MAX_GRID_X,
+    CUDA_MAX_GRID_YZ,
+    INT32_MAX,
+    cuda_device_caps,
+    cuda_device_caps_if_needed,
+    cuda_device_context,
+    tiled_grid_dim_fits,
+)
+from .dtypes import (
+    HALF_DTYPES,
+    STANDARD_FLOAT_DTYPES,
+    NativeMatmulDomain,
+)
+from .operands import (
+    broadcast_shapes,
+    can_collapse_as_view,
+    cast_floating_tensor,
+    cast_floating_tensors_like,
+    compact_shape,
+    copy_cuda_operand,
+    cuda_autocast_target_dtype,
+    empty_contiguous,
+    expand_to_shape,
+    flatten_cuda_operand,
+    packed_static_axis,
+    prepare_cuda_autocast_operands,
+    resolve_neg_for_layout,
+    resolve_neg_preserving_broadcast,
+    restore_compact_gradients,
+    restore_compact_view,
+)
+from .precision import (
+    COMPENSATED_FLOAT32_DOTS,
+    FLOAT32_DOT_AUTO,
+    FLOAT32_DOT_BF16X3,
+    FLOAT32_DOT_BF16X6,
+    FLOAT32_DOT_BF16X9,
+    FLOAT32_DOT_BLACKWELL,
+    FLOAT32_DOT_IEEE,
+    FLOAT32_DOT_PRECISIONS,
+    FLOAT32_DOT_SETTINGS,
+    FLOAT32_DOT_TF32,
+    FLOAT32_DOT_TF32X3,
+    auto_float32_dot_precision,
+    captured_native_matmul_precision_state,
+    cuda_wide_matmul_requires_fp32,
+    current_native_matmul_precision_state,
+    float32_accumulating_matmul,
+    float32_dot_precision,
+    get_float32_dot_precision,
+    matmul_precision,
+    native_matmul_domain,
+    native_matmul_fp16_accumulation_enabled,
+    require_native_matmul_precision_state,
+    require_triton_dot_precision,
+    set_float32_dot_precision,
+    supported_triton_dot_precision,
+    triton_dot_precision,
+    triton_matmul_domain,
+)
+from .predicates import (
+    is_compiling,
+    is_external_fake,
+    is_tracing,
+)
+from .tiles import (
+    MIN_DOT_BLOCK,
+    MIN_DOT_REDUCTION,
+    dot_tile_shared_bytes,
+    halved_dot_blocks,
+    narrowed_dot_tile,
+    shared_memory_budget,
+)
+from .validation import (
+    describe_tensor,
+    require_broadcast_axes,
+    require_cuda,
+    require_finite_float,
+    require_integer,
+    require_nonnegative_real,
+    require_same_device,
+    require_shape,
+    require_shape_match,
+    require_strided,
+    tensor_or_placeholder,
+    tensors_share_device,
+    unsupported,
+)
+
+__all__ = [
+    "COMPENSATED_FLOAT32_DOTS",
+    "CUDA_MAX_GRID_X",
+    "CUDA_MAX_GRID_YZ",
+    "FLOAT32_DOT_AUTO",
+    "FLOAT32_DOT_BF16X3",
+    "FLOAT32_DOT_BF16X6",
+    "FLOAT32_DOT_BF16X9",
+    "FLOAT32_DOT_BLACKWELL",
+    "FLOAT32_DOT_IEEE",
+    "FLOAT32_DOT_PRECISIONS",
+    "FLOAT32_DOT_SETTINGS",
+    "FLOAT32_DOT_TF32",
+    "FLOAT32_DOT_TF32X3",
+    "HALF_DTYPES",
+    "INT32_MAX",
+    "MIN_DOT_BLOCK",
+    "MIN_DOT_REDUCTION",
+    "MetadataCache",
+    "NativeMatmulDomain",
+    "STANDARD_FLOAT_DTYPES",
+    "TensorMetadataKey",
+    "auto_float32_dot_precision",
+    "autograd_function_active",
+    "broadcast_shapes",
+    "can_collapse_as_view",
+    "captured_native_matmul_precision_state",
+    "cast_floating_tensor",
+    "cast_floating_tensors_like",
+    "compact_shape",
+    "copy_cuda_operand",
+    "cuda_autocast_target_dtype",
+    "cuda_device_caps",
+    "cuda_device_caps_if_needed",
+    "cuda_device_context",
+    "cuda_wide_matmul_requires_fp32",
+    "current_native_matmul_precision_state",
+    "describe_tensor",
+    "disable_functorch",
+    "dot_tile_shared_bytes",
+    "empty_contiguous",
+    "empty_with_dependencies",
+    "expand_to_shape",
+    "flatten_cuda_operand",
+    "float32_accumulating_matmul",
+    "float32_dot_precision",
+    "forward_mode_active",
+    "functorch_transforms_active",
+    "get_float32_dot_precision",
+    "halved_dot_blocks",
+    "has_forward_mode_tangent",
+    "independent_grad_views",
+    "is_compiling",
+    "is_external_fake",
+    "is_tracing",
+    "matmul_precision",
+    "narrowed_dot_tile",
+    "native_autograd",
+    "native_matmul_domain",
+    "native_matmul_fp16_accumulation_enabled",
+    "needs_grad",
+    "packed_static_axis",
+    "plain_tensor_call",
+    "prepare_cuda_autocast_operands",
+    "require_broadcast_axes",
+    "require_cuda",
+    "require_finite_float",
+    "require_integer",
+    "require_native_matmul_precision_state",
+    "require_no_forward_mode",
+    "require_nonnegative_real",
+    "require_same_device",
+    "require_shape",
+    "require_shape_match",
+    "require_strided",
+    "require_triton_dot_precision",
+    "resolve_neg_for_layout",
+    "resolve_neg_preserving_broadcast",
+    "restore_compact_gradients",
+    "restore_compact_view",
+    "set_float32_dot_precision",
+    "shared_memory_budget",
+    "supported_triton_dot_precision",
+    "tensor_metadata_key",
+    "tensor_or_placeholder",
+    "tensors_require_grad",
+    "tensors_share_device",
+    "tiled_grid_dim_fits",
+    "triton_dot_precision",
+    "triton_matmul_domain",
+    "unsupported",
+    "unwrap_functorch_tensor",
+    "zeros_with_dependency",
+]

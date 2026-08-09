@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 
 import pytest
@@ -30,7 +31,6 @@ from danling.tensors import NestedTensor
 
 def pytest_make_parametrize_id(config: pytest.Config, val: object, argname: str) -> str | None:
     r"""Give common parameter values stable, readable collection ids."""
-
     del config, argname
     if isinstance(val, torch.dtype):
         return str(val).removeprefix("torch.")
@@ -42,9 +42,8 @@ def pytest_make_parametrize_id(config: pytest.Config, val: object, argname: str)
 
 
 @pytest.fixture
-def cuda(request: pytest.FixtureRequest) -> torch.device:
+def cuda(request: pytest.FixtureRequest) -> Iterator[torch.device]:
     r"""Return the CUDA device, or skip a test that requires one."""
-
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
     marker = request.node.get_closest_marker("cuda_device")
@@ -52,22 +51,23 @@ def cuda(request: pytest.FixtureRequest) -> torch.device:
         index = marker.args[0]
         if index >= torch.cuda.device_count():
             pytest.skip(f"CUDA device {index} is not available")
-        return torch.device("cuda", index)
-    return torch.device("cuda")
+        selected = torch.device("cuda", index)
+    else:
+        selected = torch.device("cuda")
+    with torch.cuda.device(selected):
+        yield selected
 
 
 @pytest.fixture
 def device(request: pytest.FixtureRequest) -> torch.device:
     r"""Resolve a CPU/CUDA parameter using the case's CUDA device selection."""
-
     selected = torch.device(request.param)
     return request.getfixturevalue("cuda") if selected.type == "cuda" else selected
 
 
 @pytest.fixture
 def compiler_cache():
-    """Isolate compiled-callable caches and release them even when a test fails."""
-
+    r"""Isolate compiled-callable caches and release them even when a test fails."""
     torch.compiler.reset()
     try:
         yield
@@ -78,7 +78,6 @@ def compiler_cache():
 @pytest.fixture(autouse=True)
 def pin_float32_matmul_precision():
     r"""Pin CUDA matmul precision to IEEE for each test, restoring the previous state afterward."""
-
     original_generic = torch.backends.fp32_precision  # type: ignore[attr-defined]
     original_backend = torch.backends.cuda.matmul.fp32_precision
     torch.backends.cuda.matmul.fp32_precision = "ieee"
