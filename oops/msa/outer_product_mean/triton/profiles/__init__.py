@@ -1,0 +1,56 @@
+# OOps
+# Copyright (C) 2026-Present  Valhalla Technology
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+from ..schedule import SegmentedOuterProductMeanPhaseProfile, SegmentedOuterProductMeanScheduleCatalog
+from . import generic as _generic
+from . import sm80 as _sm80
+from . import sm89 as _sm89
+from . import sm90 as _sm90
+from .generic import (
+    BACKWARD_PAIR_FALLBACK,
+    CONTRACTION_WORKSPACE_BYTES,
+    DUAL_PROJECTION_FALLBACK,
+    TAIL_FALLBACK,
+)
+from .sm80 import DENSE_FORWARD_WORKSPACE_TARGETS, DUAL_PROJECTION_TARGETS
+from .sm90 import CAST_WORKSPACE_TARGETS, SEGMENTED_WEIGHT_GRADIENT_TARGETS
+
+WEIGHT_TILE_TARGETS = (*_sm89.WEIGHT_TILE_TARGETS, *_sm90.WEIGHT_TILE_TARGETS)
+TAIL_TARGETS = (*_sm80.TAIL_TARGETS, _sm89.TAIL_TARGET, *_sm90.TAIL_TARGETS)
+SEGMENTED_LEFT_TARGETS = (*_sm89.SEGMENTED_LEFT_TARGETS, *_sm90.SEGMENTED_LEFT_TARGETS)
+BACKWARD_PAIR_TARGETS = (*_sm80.BACKWARD_PAIR_TARGETS, _sm89.BACKWARD_PAIR_HALF_TARGET, *_sm90.BACKWARD_PAIR_TARGETS)
+
+SEGMENTED_SCHEDULES = SegmentedOuterProductMeanScheduleCatalog(
+    outer=SegmentedOuterProductMeanPhaseProfile(
+        _generic.SEGMENTED_OUTER_FALLBACK,
+        _sm80.SEGMENTED_OUTER_TARGETS + _sm89.SEGMENTED_OUTER_TARGETS + _sm90.SEGMENTED_OUTER_TARGETS,
+    ),
+    count=SegmentedOuterProductMeanPhaseProfile(
+        _generic.SEGMENTED_COUNT_FALLBACK,
+        _sm80.SEGMENTED_COUNT_TARGETS + _sm89.SEGMENTED_COUNT_TARGETS + _sm90.SEGMENTED_COUNT_TARGETS,
+    ),
+    mask_backward=SegmentedOuterProductMeanPhaseProfile(
+        _generic.SEGMENTED_MASK_BACKWARD_FALLBACK,
+        _sm80.SEGMENTED_MASK_BACKWARD_TARGETS,
+    ),
+    workspace_targets=_sm89.SEGMENTED_WORKSPACE_TARGETS,
+)
+
+__all__ = [
+    "BACKWARD_PAIR_FALLBACK",
+    "BACKWARD_PAIR_TARGETS",
+    "CAST_WORKSPACE_TARGETS",
+    "CONTRACTION_WORKSPACE_BYTES",
+    "DENSE_FORWARD_WORKSPACE_TARGETS",
+    "DUAL_PROJECTION_FALLBACK",
+    "DUAL_PROJECTION_TARGETS",
+    "SEGMENTED_LEFT_TARGETS",
+    "SEGMENTED_SCHEDULES",
+    "SEGMENTED_WEIGHT_GRADIENT_TARGETS",
+    "TAIL_FALLBACK",
+    "TAIL_TARGETS",
+    "WEIGHT_TILE_TARGETS",
+]
