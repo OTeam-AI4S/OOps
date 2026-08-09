@@ -7,6 +7,7 @@ from __future__ import annotations
 from ._edition import _warn_internal_users
 from ._errors import OOpsUnsupportedError
 from ._version import __version__
+from .normalization.adaptive_layer_norm.adaptive_layer_norm import adaptive_layer_norm
 from .normalization.layer_norm.layer_norm import layer_norm
 from .runtime import float32_dot_precision, get_float32_dot_precision, set_float32_dot_precision
 
@@ -15,6 +16,7 @@ _warn_internal_users()
 __all__ = [
     "OOpsUnsupportedError",
     "__version__",
+    "adaptive_layer_norm",
     "float32_dot_precision",
     "get_float32_dot_precision",
     "layer_norm",
