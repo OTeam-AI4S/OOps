@@ -42,6 +42,26 @@ def cuda(request: pytest.FixtureRequest) -> Iterator[torch.device]:
 
 
 @pytest.fixture
+def cuda_replay(cuda: torch.device):
+    r"""Check that a captured operation reads the updated input on replay."""
+
+    @torch.no_grad()
+    def check(operation, source):
+        stream = torch.cuda.Stream(device=cuda)
+        stream.wait_stream(torch.cuda.current_stream(cuda))
+        with torch.cuda.stream(stream):
+            operation()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = operation()
+        source.zero_()
+        graph.replay()
+        torch.testing.assert_close(output, operation())
+
+    return check
+
+
+@pytest.fixture
 def device(request: pytest.FixtureRequest) -> torch.device:
     r"""Resolve a CPU/CUDA parameter using the case's CUDA device selection."""
     selected = torch.device(request.param)
