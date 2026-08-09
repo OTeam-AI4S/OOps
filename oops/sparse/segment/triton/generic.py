@@ -21,29 +21,47 @@
 
 from __future__ import annotations
 
+import torch
 from torch import Tensor
 
-from ...csr.triton.backend import sum_backward_csr, sum_csr, supports_reduction_layout
+from oops.runtime import cuda_device_caps, is_compiling, is_external_fake
+from oops.runtime.cuda import MAX_FEATURE_TILES
+
+from ...csr.triton.backend import flat_features, sum_csr, supports_reduction_layout
+from . import max_fixed, softmax_fixed
+from .profiles import resolve_softmax_fragments
 
 
 def supports_segment_sum(values: Tensor, row_offsets: Tensor) -> bool:
-
     return supports_reduction_layout(values, row_offsets)
 
 
-def _launch_segment_backward(
-    grad_out: Tensor,
-    values: Tensor,
-    output: Tensor,
-    row_offsets: Tensor,
-    num_edges: int,
-    inferred_segments: int,
-    reduction: str,
-    *,
-    segment_ids: Tensor | None = None,
-) -> Tensor:
-    del values, output, reduction
-    return sum_backward_csr(grad_out, row_offsets, num_edges, inferred_segments, segment_ids)
+def supports_segment_max(values: Tensor, row_offsets: Tensor, out_segments: int) -> bool:
+    if not supports_reduction_layout(values, row_offsets):
+        return False
+    return _static_features(values, out_segments) <= MAX_FEATURE_TILES * max_fixed.MAX_BLOCK_FEATURES
+
+
+def supports_segment_softmax(logits: Tensor, row_offsets: Tensor, inferred_segments: int) -> bool:
+    if not supports_reduction_layout(logits, row_offsets):
+        return False
+    features = _static_features(logits, inferred_segments)
+    if features <= MAX_FEATURE_TILES:
+        return True
+    target = None if is_external_fake(logits) else cuda_device_caps(logits.device)
+    config = resolve_softmax_fragments(target)
+    _, _, tiles = softmax_fixed._feature_grid_shape(
+        logits.shape[0], inferred_segments, features, config.min_block_features
+    )
+    return tiles <= MAX_FEATURE_TILES
+
+
+def _static_features(values: Tensor, segments: int) -> int:
+    # The concrete launch plan checks the grid for dynamic inputs.
+    count = values.numel()
+    if is_compiling() or isinstance(count, torch.SymInt) or isinstance(segments, torch.SymInt):
+        return 0
+    return flat_features(values) if count and segments else 0
 
 
 def _execute_segment_sum_forward(

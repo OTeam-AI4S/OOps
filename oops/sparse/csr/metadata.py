@@ -23,8 +23,9 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
-from oops.runtime import is_compiling, require_integer, require_shape, unsupported
+from oops.runtime import INT32_MAX, is_compiling, require_integer, require_shape, unsupported
 
 from .graph import CSRGraph, validate_csr_metadata
 from .layout import edge_rows_with_features, narrow_edge_rows
@@ -44,7 +45,6 @@ def validate_row_offsets(
     num_edges: int,
     edge_name: str = "values",
 ) -> int:
-
     require_strided_metadata(row_offsets=row_offsets)
     if row_offsets.dim() != 1:
         raise ValueError("row_offsets must have shape (N + 1,)")
@@ -84,7 +84,6 @@ def canonical_csr_metadata(
     num_segments: int | None,
     segment_ids: Tensor | None,
 ) -> tuple[Tensor, int, int, Tensor | None]:
-
     if isinstance(metadata, CSRGraph):
         if segment_ids is not None:
             raise TypeError("segment_ids must not be passed separately when row_offsets is a CSRGraph")
@@ -130,7 +129,6 @@ def canonical_segment_ids(
     *,
     feature_shape: tuple[int, ...] | None = None,
 ) -> Tensor:
-
     require_strided_metadata(row_offsets=row_offsets, segment_ids=segment_ids)
     ids = segment_ids
     if feature_shape is not None:
@@ -138,12 +136,15 @@ def canonical_segment_ids(
         if ids is not None:
             ids = narrow_edge_rows(ids, num_edges)
     positions = torch.arange(num_edges, device=row_offsets.device, dtype=torch.int64)
+    narrow = statically_known_true(row_offsets.numel() - 1 <= INT32_MAX)
     if ids is None:
         ids = torch.searchsorted(
             row_offsets[1:],
             positions,
             right=True,
-            out_int32=row_offsets.dtype == torch.int32,
+            out_int32=row_offsets.dtype == torch.int32 and narrow,
         )
+    if not narrow:
+        ids = ids.to(torch.int64)
     covered = (positions >= row_offsets[0]) & (positions < row_offsets[-1])
     return torch.where(covered, ids, row_offsets.numel() - 1)

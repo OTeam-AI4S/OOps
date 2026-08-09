@@ -36,7 +36,6 @@ def bounded_node(node, num_nodes):
 
 @triton.jit
 def bounded_edge_offset(edge, num_edges):
-
     return tl.minimum(tl.maximum(edge.to(tl.int64), 0), num_edges)
 
 
