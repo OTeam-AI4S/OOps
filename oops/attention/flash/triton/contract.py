@@ -21,7 +21,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias
@@ -30,7 +30,6 @@ import torch
 from torch import Tensor
 from triton.runtime.errors import OutOfResources
 
-from oops.core import TargetDescriptor
 from oops.runtime import cuda_device_context, unsupported
 
 from .problem import AttentionProblem
@@ -78,26 +77,6 @@ AttentionAdmissionKey: TypeAlias = tuple[
 
 
 @dataclass(frozen=True, slots=True)
-class SharedBiasLaunch:
-    grid: tuple[int, int, int]
-    block_query: int
-    block_key: int
-    num_stages: int
-
-
-@dataclass(frozen=True, slots=True)
-class AttentionBiasBackward:
-    write_with_query: bool = True
-    transpose_shared: bool = True
-    stage_shared: Callable[[AttentionProblem, torch.dtype, TargetDescriptor, int], SharedBiasLaunch | None] | None = (
-        None
-    )
-
-
-DEFAULT_BIAS_BACKWARD = AttentionBiasBackward()
-
-
-@dataclass(frozen=True, slots=True)
 class FlashAttentionBackend:
 
     operator: str
@@ -105,7 +84,6 @@ class FlashAttentionBackend:
     schedules: AttentionScheduleCatalog
     float32_dot: str | None = None
     contiguous_fake_bias_gradient: bool = False
-    bias_backward: Callable[[TargetDescriptor, Tensor, Tensor | None], AttentionBiasBackward] | None = None
 
 
 @dataclass(frozen=True, slots=True)

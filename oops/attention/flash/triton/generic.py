@@ -27,16 +27,13 @@ import torch
 from torch import Tensor
 from triton.language import constexpr
 
-from oops.attention._layout import compact_attention_view
 from oops.core._math import _ceil_div
 from oops.runtime import (
     CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ,
     INT32_MAX,
-    cuda_device_caps,
     cuda_device_caps_if_needed,
-    is_compiling,
-    is_external_fake,
+    is_tracing,
     matmul_precision,
     require_triton_dot_precision,
     tensor_or_placeholder,
@@ -44,9 +41,8 @@ from oops.runtime import (
 from oops.runtime.cuda import _grid_3d_fits
 
 from . import kernel
-from .contract import DEFAULT_BIAS_BACKWARD, FlashAttentionBackend, PreparedAttention, attention_launch_context
+from .contract import FlashAttentionBackend, PreparedAttention, attention_launch_context
 from .problem import (
-    BIAS_PARTIAL_WORKSPACE_BYTES,
     AttentionProblem,
     Strides5,
     attention_bias_modifies_probabilities,
@@ -54,7 +50,6 @@ from .problem import (
     attention_lse_strides,
     attention_score_result,
     attention_tensor_strides,
-    cast_attention_gradient,
     empty_attention_gradient,
     pair_mask_batch_layout,
     pair_mask_strides,
@@ -78,8 +73,7 @@ def attention_forward_launchable(
     mask: Tensor | None,
     bias: Tensor | None,
 ) -> bool:
-
-    if is_compiling() or is_external_fake(query):
+    if is_tracing(query):
         return True
     problem = backend.bind_problem(query, key, value, mask, bias, bind_launch_strides=False)
     precision = matmul_precision(query.dtype, backend.float32_dot)
@@ -96,100 +90,11 @@ def prepare_attention(
     *,
     precision: str,
 ) -> PreparedAttention | None:
-
     problem = backend.bind_problem(query, key, value, mask, bias, bind_launch_strides=True)
     forward_plan = _forward_plan(backend, problem, query.device, precision)
     if any(extent <= 0 for extent in forward_plan.grid):
         return None
     return PreparedAttention(problem=problem, forward_plan=forward_plan, precision=precision)
-
-
-def _forward_plan(
-    backend: FlashAttentionBackend, problem: AttentionProblem, device: torch.device, precision: str
-) -> AttentionLaunchPlan:
-    target = cuda_device_caps_if_needed(
-        device,
-        backend.schedules.target_changes_plan(
-            problem,
-            (AttentionPhase.FORWARD,),
-            precision=precision,
-        ),
-    )
-    return backend.schedules.resolve(
-        problem,
-        AttentionPhase.FORWARD,
-        precision=precision,
-        target=target,
-    )
-
-
-def _attention_tile_grid(plan: AttentionLaunchPlan) -> tuple[int, ...]:
-    heads, tokens = plan.grid
-    if tokens <= CUDA_MAX_GRID_YZ:
-        return heads, tokens
-    return heads, CUDA_MAX_GRID_YZ, _ceil_div(tokens, CUDA_MAX_GRID_YZ)
-
-
-def _grid_pages(grid: tuple[int, ...]):
-    x, y, z = (*grid, 1, 1, 1)[:3]
-    if _grid_3d_fits((x, y, z)):
-        yield grid, (None, None, None)
-        return
-    limits = (CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, CUDA_MAX_GRID_YZ)[: len(grid)]
-    for starts in product(*(range(0, extent, limit) for extent, limit in zip(grid, limits, strict=True))):
-        physical = tuple(min(extent - start, limit) for extent, limit, start in zip(grid, limits, starts, strict=True))
-        offsets = tuple(start or None for start in starts) + (None,) * (3 - len(starts))
-        yield physical, offsets
-
-
-def _launch_grid_pages(launch, *operands, grid, **options):
-    for physical, offsets in _grid_pages(grid):
-        launch(*operands, grid_offsets=offsets, grid=physical, **options)
-
-
-def _launch_attention_tile(phase, operands, config, *, grid, **options):
-    config = attention_tile_config(*config)
-    for physical, offsets in _grid_pages(grid):
-        kernel.masked_attention_tile.run(phase, (*operands, offsets), config, grid=physical, **options)
-
-
-def _requires_wide_offsets(
-    problem: AttentionProblem,
-    block_query: int,
-    block_key: int,
-    block_channel: int,
-    *,
-    query_views: tuple[Strides5, ...],
-    key_views: tuple[Strides5, ...] = (),
-    pair_views: tuple[tuple[int, int], ...] = (),
-) -> bool:
-    # The kernels form offsets for the padded tail lanes before masking their accesses.
-    queries = _ceil_div(problem.query_length, block_query) * block_query - 1
-    keys = _ceil_div(problem.key_length, block_key) * block_key - 1
-    channels = _ceil_div(problem.head_size, block_channel) * block_channel - 1
-    spans = (
-        *(queries * abs(strides[2]) + channels * abs(strides[4]) for strides in query_views),
-        *(keys * abs(strides[2]) + channels * abs(strides[4]) for strides in key_views),
-        *(queries * abs(query_stride) + keys * abs(key_stride) for query_stride, key_stride in pair_views),
-    )
-    return max(queries + 1, keys + 1 if key_views else 0, *spans) > INT32_MAX
-
-
-def _transpose_shared_bias(bias: Tensor) -> Tensor:
-    view = compact_attention_view(bias)
-    transposed = view.transpose(-1, -2)
-    # Each key/value tile fixes the batch, group, and head for its bias matrix.
-    if transposed.stride()[-2:] != (transposed.shape[-1], 1):
-        transposed = transposed.contiguous()
-    return transposed if view is bias else transposed.expand(*bias.shape[:-2], bias.shape[-1], bias.shape[-2])
-
-
-def prepare_attention_bias_transpose(backend: FlashAttentionBackend, query: Tensor, bias: Tensor) -> Tensor | None:
-    policy = backend.bias_backward
-    transpose_shared = DEFAULT_BIAS_BACKWARD.transpose_shared
-    if policy is not None:
-        transpose_shared = policy(cuda_device_caps(bias.device), query, bias).transpose_shared
-    return _transpose_shared_bias(resolve_attention_operand(bias)) if transpose_shared else None
 
 
 def run_attention_forward(
@@ -209,7 +114,6 @@ def run_attention_forward(
     prepared: PreparedAttention | None = None,
     validate_only: bool = False,
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-
     contiguous = contiguous_zero_scale and scale == 0.0
     with attention_launch_context(backend.operator, query.device, "forward"):
         if validate_only:
@@ -245,14 +149,10 @@ def run_attention_forward(
             if prepared is not None
             else backend.bind_problem(query, key, value, mask, bias, bind_launch_strides=True)
         )
-        if prepared is None:
-            plan = _forward_plan(backend, problem, query.device, precision)
-        else:
-            plan = prepared.forward_plan
+        plan = _forward_plan(backend, problem, query.device, precision) if prepared is None else prepared.forward_plan
         grid = _attention_tile_grid(plan)
-        staged_head = problem.head_size > plan.tile.block_channel
         output = attention_score_result(
-            query, contiguous=contiguous, dtype=torch.float32 if keep_float32_output or staged_head else query.dtype
+            query, contiguous=contiguous, dtype=torch.float32 if keep_float32_output else query.dtype
         )
         # Both outputs use the same element offsets, regardless of their storage dtype.
         public = torch.empty_like(output, dtype=query.dtype) if publish_output and output.dtype != query.dtype else None
@@ -320,14 +220,12 @@ def run_attention_forward(
         )
         if public is not None:
             return public, lse, output if keep_float32_output else None
-        if not keep_float32_output and staged_head and output.dtype != query.dtype:
-            output = output.to(query.dtype)
         return output, lse, None
 
 
 def run_attention_backward(
     backend: FlashAttentionBackend,
-    grad_output: Tensor,
+    upstream: Tensor,
     query: Tensor,
     key: Tensor,
     value: Tensor,
@@ -344,12 +242,13 @@ def run_attention_backward(
     need_grad_bias: bool,
     contiguous_zero_scale: bool = False,
     prepared: PreparedAttention | None = None,
-    shared_bias_transpose: Tensor | None = None,
     qkv_out: tuple[Tensor | None, Tensor | None, Tensor | None] = (None, None, None),
     bias_out: Tensor | None = None,
+    bias_accum: Tensor | None = None,
+    accumulate_bias: bool = False,
+    final_bias_store: bool = True,
     gradient_memory_format: torch.memory_format = torch.preserve_format,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
-
     contiguous = contiguous_zero_scale and scale == 0.0
     with attention_launch_context(backend.operator, query.device, "backward"):
         if prepared is None and (query.numel() == 0 or key.numel() == 0):
@@ -367,16 +266,23 @@ def run_attention_backward(
         zero_bias_gradient = bias is not None and need_grad_bias and not wants_bias_gradient
         if zero_bias_gradient and not (need_grad_query or need_grad_key or need_grad_value):
             assert bias is not None
+            if not accumulate_bias:
+                dst = bias_out if final_bias_store and bias_out is not None else bias_accum
+                if dst is not None:
+                    dst.zero_()
             return (
                 attention_score_result(query, contiguous=contiguous, zero=True) if zero_query else None,
                 attention_score_result(key, contiguous=contiguous, zero=True) if zero_key else None,
                 None,
-                torch.zeros_like(bias, memory_format=torch.contiguous_format),
+                (
+                    bias_out
+                    if final_bias_store and bias_out is not None
+                    else torch.zeros_like(bias, memory_format=torch.contiguous_format)
+                ),
             )
         needs_delta = need_grad_query or need_grad_key or wants_bias_gradient
         if (zero_query or zero_key) and not (needs_delta or need_grad_value):
             if not contiguous:
-                # Match the usual scalar-expanded score layout without resolving operand values.
                 scalar = torch.empty((), device=query.device, dtype=query.dtype)
                 query, key = scalar.expand(query.shape), scalar.expand(key.shape)
             return (
@@ -391,16 +297,14 @@ def run_attention_backward(
             output = resolve_attention_operand(output)
         mask = None if mask is None else resolve_attention_operand(mask)
         bias = None if bias is None else resolve_attention_operand(bias)
-        # The backward kernels share LSE and delta strides.
         lse = resolve_attention_operand(lse).contiguous()
-        grad_output = resolve_attention_operand(grad_output.to(query.dtype))
+        upstream = resolve_attention_operand(upstream if upstream.dtype == query.dtype else upstream.to(query.dtype))
         if prepared is not None and any(
             resolved is not original
             for resolved, original in zip((query, key, value, mask, bias), originals, strict=True)
         ):
             prepared = None
         if prepared is not None:
-            # Saved-tensor hooks may unpack the same values into a new layout.
             bound = prepared.problem
             bias_strides = attention_bias_strides(bias)
             if bound.bias_groups == 1:
@@ -419,16 +323,12 @@ def run_attention_backward(
             if prepared is not None
             else backend.bind_problem(query, key, value, mask, bias, bind_launch_strides=True)
         )
-        grad_output_strides = attention_tensor_strides(problem.tensor_layout, grad_output)
+        upstream_strides = attention_tensor_strides(problem.tensor_layout, upstream)
         output_strides = attention_tensor_strides(problem.tensor_layout, output)
         effective_scale = resolve_scale(problem.head_size, scale)
-        shared_bias = bias is not None and problem.bias_groups == 1
-        broadcast_bias = wants_bias_gradient and shared_bias and problem.num_groups != 1
-        bias_backward = backend.bias_backward
         target = cuda_device_caps_if_needed(
             query.device,
-            (wants_bias_gradient and bias_backward is not None)
-            or backend.schedules.target_changes_plan(
+            backend.schedules.target_changes_plan(
                 problem,
                 (
                     AttentionPhase.BACKWARD_PREPROCESS,
@@ -439,120 +339,64 @@ def run_attention_backward(
                 precision=precision,
             ),
         )
-        bias_policy = DEFAULT_BIAS_BACKWARD
-        if bias_backward is not None and (wants_bias_gradient or (shared_bias and (need_grad_key or need_grad_value))):
-            bias_policy = bias_backward(target or cuda_device_caps(query.device), query, bias)
-        compact_heads = wants_bias_gradient and bias is not None and bias.shape[-3] == 1 and problem.num_heads != 1
-        compact_queries = wants_bias_gradient and bias is not None and bias.shape[-2] == 1 and problem.query_length != 1
-        broadcast_batches = (
-            wants_bias_gradient
-            and bias is not None
-            and bias.dim() == 5
-            and bias.shape[0] == 1
-            and problem.batch_size != 1
-        )
-        compact_bias = compact_heads or compact_queries or broadcast_batches
-        independent_bias = wants_bias_gradient and (compact_bias or not bias_policy.write_with_query)
-        query_writes_bias = wants_bias_gradient and not (broadcast_bias or independent_bias)
         keep_mask = tensor_or_placeholder(mask, query)
         kernel_bias = tensor_or_placeholder(bias, query)
 
-        query_plan = (
-            backend.schedules.resolve(problem, AttentionPhase.BACKWARD_QUERY, precision=precision, target=target)
-            if need_grad_query or query_writes_bias
-            else None
-        )
-        # dV = P.T @ dO needs neither V nor delta.
+        # Fixed stage 1: always compute delta in backward_preprocess whenever any score gradient is needed.
         delta: Tensor | None = None
         if needs_delta:
             delta = torch.empty_like(lse, dtype=torch.float32)
-            if query_plan is None or problem.head_size > query_plan.tile.block_channel:
-                preprocess_plan = backend.schedules.resolve(
-                    problem,
-                    AttentionPhase.BACKWARD_PREPROCESS,
-                    precision=precision,
-                    target=target,
-                )
-                preprocess_tile = preprocess_plan.tile
-                preprocess_grid = _attention_tile_grid(preprocess_plan)
-                _launch_grid_pages(
-                    kernel._flash_attention_backward_preprocess.run,
-                    output,
-                    grad_output,
-                    delta,
-                    *output_strides,
-                    *grad_output_strides,
-                    *attention_lse_strides(delta),
-                    problem.num_groups,
-                    problem.query_length,
-                    problem.num_heads,
-                    problem.head_size,
-                    problem.query_length % preprocess_tile.block_query == 0,
-                    problem.head_size % preprocess_tile.block_channel == 0,
-                    preprocess_tile.block_query,
-                    preprocess_tile.block_channel,
-                    split_token_grid=len(preprocess_grid) == 3,
-                    num_warps=preprocess_tile.num_warps,
-                    grid=preprocess_grid,
-                    warmup=False,
-                )
+            preprocess_plan = backend.schedules.resolve(
+                problem,
+                AttentionPhase.BACKWARD_PREPROCESS,
+                precision=precision,
+                target=target,
+            )
+            preprocess_tile = preprocess_plan.tile
+            preprocess_grid = _attention_tile_grid(preprocess_plan)
+            _launch_grid_pages(
+                kernel._flash_attention_backward_preprocess.run,
+                output,
+                upstream,
+                delta,
+                *output_strides,
+                *upstream_strides,
+                *attention_lse_strides(delta),
+                problem.num_groups,
+                problem.query_length,
+                problem.num_heads,
+                problem.head_size,
+                problem.query_length % preprocess_tile.block_query == 0,
+                problem.head_size % preprocess_tile.block_channel == 0,
+                preprocess_tile.block_query,
+                preprocess_tile.block_channel,
+                split_token_grid=len(preprocess_grid) == 3,
+                num_warps=preprocess_tile.num_warps,
+                grid=preprocess_grid,
+                warmup=False,
+            )
 
-        grad_bias_plan = (
-            backend.schedules.resolve(problem, AttentionPhase.GRAD_BIAS, precision=precision, target=target)
-            if broadcast_bias or independent_bias
-            else None
-        )
-        bias_value_feature = grad_bias_plan.tile.value_feature if grad_bias_plan is not None else 0
-        final_bias = query_writes_bias or (not compact_bias and (independent_bias or bias_value_feature > 0))
-        grad_bias_dtype = bias.dtype if bias is not None and final_bias else torch.float32
-        grad_bias = None
-        if bias_out is not None and query_writes_bias and bias_out.dtype == grad_bias_dtype:
-            grad_bias = bias_out
-        elif bias is not None and wants_bias_gradient:
-            grad_bias_shape = tuple(bias.shape)
-            if compact_heads and not compact_queries:
-                grad_bias_dtype = bias.dtype
-            if compact_queries:
-                assert grad_bias_plan is not None
-                query_tiles = _ceil_div(problem.query_length, grad_bias_plan.tile.block_query)
-                workspace = grad_bias_plan.tile.group_workspace_bytes or BIAS_PARTIAL_WORKSPACE_BYTES
-                bytes_per_part = max(1, bias.numel()) * grad_bias_dtype.itemsize
-                query_parts = min(query_tiles, CUDA_MAX_GRID_YZ, max(1, workspace // bytes_per_part))
-                grad_bias_shape = (*bias.shape[:-2], query_parts, bias.shape[-1])
-            grad_bias = torch.empty(grad_bias_shape, device=query.device, dtype=grad_bias_dtype)
-        query_grad_bias = grad_bias if query_writes_bias else None
-
+        # Fixed stage 2: backward_query computes grad_query directly in query.dtype.
         grad_query: Tensor | None = None
-        if query_plan is not None:
+        if need_grad_query:
             assert delta is not None
+            query_plan = backend.schedules.resolve(
+                problem, AttentionPhase.BACKWARD_QUERY, precision=precision, target=target
+            )
             query_tile = query_plan.tile
             query_grid = _attention_tile_grid(query_plan)
             query_block_key = query_tile.block_key
             assert query_block_key is not None
-            grad_query = (
-                empty_attention_gradient(
-                    query, query_tile.block_channel, out=qkv_out[0], memory_format=gradient_memory_format
-                )
-                if need_grad_query
-                else None
-            )
-            grad_query_strides = attention_tensor_strides(
-                problem.tensor_layout, tensor_or_placeholder(grad_query, query)
-            )
-            query_grad_bias_strides = attention_bias_strides(query_grad_bias)
+            grad_query = empty_attention_gradient(query, out=qkv_out[0], memory_format=gradient_memory_format)
+            grad_query_strides = attention_tensor_strides(problem.tensor_layout, grad_query)
             wide_offsets = _requires_wide_offsets(
                 problem,
                 query_tile.block_query,
                 query_block_key,
                 query_tile.block_channel,
-                query_views=(
-                    problem.query_strides,
-                    grad_output_strides,
-                    *((output_strides,) if problem.head_size <= query_tile.block_channel else ()),
-                    *((grad_query_strides,) if grad_query is not None else ()),
-                ),
+                query_views=(problem.query_strides, upstream_strides, grad_query_strides),
                 key_views=(problem.key_strides, problem.value_strides),
-                pair_views=(problem.mask_strides[-2:], problem.bias_strides[-2:], query_grad_bias_strides[-2:]),
+                pair_views=(problem.mask_strides[-2:], problem.bias_strides[-2:]),
             )
             _launch_attention_tile(
                 kernel._flash_attention_backward_query,
@@ -564,10 +408,8 @@ def run_attention_backward(
                     kernel_bias,
                     lse,
                     delta,
-                    grad_output,
-                    output,
-                    tensor_or_placeholder(grad_query, query),
-                    tensor_or_placeholder(query_grad_bias, query),
+                    upstream,
+                    grad_query,
                     *problem.query_strides,
                     *problem.key_strides,
                     *problem.value_strides,
@@ -575,10 +417,8 @@ def run_attention_backward(
                     problem.mask_batch_layout,
                     *problem.bias_strides,
                     *attention_lse_strides(lse),
-                    *grad_output_strides,
-                    *output_strides,
+                    *upstream_strides,
                     *grad_query_strides,
-                    *query_grad_bias_strides,
                     problem.num_groups,
                     problem.query_length,
                     problem.key_length,
@@ -590,8 +430,6 @@ def run_attention_backward(
                     problem.head_size,
                     problem.mask_kind,
                     bias is not None,
-                    need_grad_query,
-                    query_writes_bias,
                     problem.query_length % query_tile.block_query == 0,
                     problem.key_length % query_block_key == 0,
                     problem.head_size % query_tile.block_channel == 0,
@@ -609,8 +447,7 @@ def run_attention_backward(
                 warmup=False,
             )
 
-            grad_query = cast_attention_gradient(grad_query, query.dtype)
-
+        # Fixed stage 3: backward_key_value computes grad_key and grad_value directly in key/value.dtype.
         grad_key: Tensor | None = None
         grad_value: Tensor | None = None
         if need_grad_key or need_grad_value:
@@ -625,16 +462,12 @@ def run_attention_backward(
             key_value_block_key = key_value_tile.block_key
             assert key_value_block_key is not None
             grad_key = (
-                empty_attention_gradient(
-                    key, key_value_tile.block_channel, out=qkv_out[1], memory_format=gradient_memory_format
-                )
+                empty_attention_gradient(key, out=qkv_out[1], memory_format=gradient_memory_format)
                 if need_grad_key
                 else None
             )
             grad_value = (
-                empty_attention_gradient(
-                    value, key_value_tile.block_channel, out=qkv_out[2], memory_format=gradient_memory_format
-                )
+                empty_attention_gradient(value, out=qkv_out[2], memory_format=gradient_memory_format)
                 if need_grad_value
                 else None
             )
@@ -642,31 +475,18 @@ def run_attention_backward(
             grad_value_strides = attention_tensor_strides(
                 problem.tensor_layout, tensor_or_placeholder(grad_value, value)
             )
-            bias_transposed = shared_bias and bias_policy.transpose_shared
-            if bias_transposed:
-                assert bias is not None
-                key_value_bias = (
-                    _transpose_shared_bias(bias) if shared_bias_transpose is None else shared_bias_transpose
-                )
-                batch_stride, group_stride, head_stride, key_stride, query_stride = attention_bias_strides(
-                    key_value_bias
-                )
-                key_value_bias_strides = (batch_stride, group_stride, head_stride, query_stride, key_stride)
-            else:
-                key_value_bias = kernel_bias
-                key_value_bias_strides = problem.bias_strides
             wide_offsets = _requires_wide_offsets(
                 problem,
                 key_value_tile.block_query,
                 key_value_block_key,
                 key_value_tile.block_channel,
-                query_views=(problem.query_strides, grad_output_strides),
+                query_views=(problem.query_strides, upstream_strides),
                 key_views=(
                     problem.key_strides,
                     *((problem.value_strides, grad_key_strides) if need_grad_key else ()),
                     *((grad_value_strides,) if need_grad_value else ()),
                 ),
-                pair_views=(problem.mask_strides[-2:], key_value_bias_strides[-2:]),
+                pair_views=(problem.mask_strides[-2:], problem.bias_strides[-2:]),
             )
             _launch_attention_tile(
                 kernel._flash_attention_backward_key_value,
@@ -675,10 +495,10 @@ def run_attention_backward(
                     key,
                     value,
                     keep_mask,
-                    key_value_bias,
+                    kernel_bias,
                     lse,
                     tensor_or_placeholder(delta, lse),
-                    grad_output,
+                    upstream,
                     tensor_or_placeholder(grad_key, key),
                     tensor_or_placeholder(grad_value, value),
                     *problem.query_strides,
@@ -686,9 +506,9 @@ def run_attention_backward(
                     *problem.value_strides,
                     *problem.mask_strides,
                     problem.mask_batch_layout,
-                    *key_value_bias_strides,
+                    *problem.bias_strides,
                     *attention_lse_strides(lse),
-                    *grad_output_strides,
+                    *upstream_strides,
                     *grad_key_strides,
                     *grad_value_strides,
                     problem.num_groups,
@@ -702,7 +522,6 @@ def run_attention_backward(
                     problem.head_size,
                     problem.mask_kind,
                     bias is not None,
-                    bias_transposed,
                     need_grad_key,
                     need_grad_value,
                     problem.query_length % key_value_tile.block_query == 0,
@@ -721,79 +540,67 @@ def run_attention_backward(
                 grid=key_value_grid,
                 warmup=False,
             )
-            del key_value_bias
-            grad_key = cast_attention_gradient(grad_key, key.dtype)
-            grad_value = cast_attention_gradient(grad_value, value.dtype)
 
-        if grad_bias_plan is not None:
+        # Fixed stage 4: grad_bias computes all bias gradients in 1 deterministic Triton kernel launch.
+        grad_bias: Tensor | None = None
+        if wants_bias_gradient:
             assert bias is not None
-            assert grad_bias is not None
             assert delta is not None
+            grad_bias_plan = backend.schedules.resolve(
+                problem, AttentionPhase.GRAD_BIAS, precision=precision, target=target
+            )
             grad_bias_tile = grad_bias_plan.tile
             grad_bias_block_key = grad_bias_tile.block_key
             assert grad_bias_block_key is not None
-            include_full_bias = independent_bias and not broadcast_bias
+            bias_value_feature = grad_bias_tile.value_feature
+            shared_bias = problem.bias_groups == 1
+            broadcast_bias = shared_bias and problem.num_groups != 1
+            compact_heads = bias.shape[-3] == 1 and problem.num_heads != 1
+            compact_queries = bias.shape[-2] == 1 and problem.query_length != 1
+            broadcast_batches = bias.dim() == 5 and bias.shape[0] == 1 and problem.batch_size != 1
+
+            if final_bias_store:
+                grad_bias = (
+                    bias_out
+                    if bias_out is not None and bias_out.dtype == bias.dtype
+                    else torch.empty_like(bias, memory_format=gradient_memory_format)
+                )
+            else:
+                assert bias_accum is not None
+                grad_bias = bias_accum
+            accum_buf = grad_bias if bias_accum is None else bias_accum
+
+            include_full_bias = not broadcast_bias
             owners = problem.bias_groups if include_full_bias else 1
             groups_per_owner = problem.num_groups // owners
-            group_parts = 1 if compact_bias else grad_bias_tile.group_parts
-            partial_bytes = grad_bias.numel() * torch.float32.itemsize
-            workspace_limit = grad_bias_tile.group_workspace_bytes
             grad_bias_grid = (
                 (1 if broadcast_batches else problem.batch_size) * bias.shape[-3] * owners,
-                grad_bias.shape[-2] if compact_queries else grad_bias_plan.grid[1],
+                1 if compact_queries else grad_bias_plan.grid[1],
                 grad_bias_plan.grid[2],
             )
-            if grad_bias_grid[0] * grad_bias_grid[1] * grad_bias_grid[2] >= 256:
-                group_parts = 1
-            while group_parts > 1 and (
-                group_parts * 4 > groups_per_owner
-                or (workspace_limit is not None and group_parts * partial_bytes > workspace_limit)
-                or grad_bias_grid[0] * group_parts > CUDA_MAX_GRID_X
-            ):
-                group_parts //= 2
-            staged = None
-            if bias_policy.stage_shared is not None and group_parts == 1 and not compact_bias:
-                assert target is not None
-                staged = bias_policy.stage_shared(problem, query.dtype, target, grad_bias_grid[0])
-            grad_bias_block_query = grad_bias_tile.block_query
-            grad_bias_stages = grad_bias_tile.num_stages
-            if staged is not None:
-                grad_bias_block_query = staged.block_query
-                grad_bias_block_key = staged.block_key
-                grad_bias_stages = staged.num_stages
-                grad_bias_grid = staged.grid
-            tasks = grad_bias_grid[0] * group_parts * grad_bias_grid[1] * grad_bias_grid[2]
-            physical_grid = (
-                (min(tasks, CUDA_MAX_GRID_X),)
-                if include_full_bias
-                else (grad_bias_grid[0] * group_parts, *grad_bias_grid[1:])
-            )
+            tasks = grad_bias_grid[0] * grad_bias_grid[1] * grad_bias_grid[2]
+            physical_grid = (min(tasks, CUDA_MAX_GRID_X),) if include_full_bias else grad_bias_grid
             bias_strides = (
                 problem.bias_strides
                 if include_full_bias
                 else (problem.shared_bias_strides[0], 0, *problem.shared_bias_strides[1:])
             )
-            output_strides = attention_bias_strides(grad_bias)
+            output_strides_b = attention_bias_strides(grad_bias)
             members = groups_per_owner * (problem.num_heads if compact_heads else 1)
             if broadcast_batches:
                 members *= problem.batch_size
             wide_offsets = members > INT32_MAX or _requires_wide_offsets(
                 problem,
-                grad_bias_block_query,
+                grad_bias_tile.block_query,
                 grad_bias_block_key,
                 max(grad_bias_tile.block_channel, bias_value_feature),
-                query_views=(problem.query_strides, grad_output_strides),
+                query_views=(problem.query_strides, upstream_strides),
                 key_views=(problem.key_strides, problem.value_strides),
                 pair_views=(
                     problem.mask_strides[-2:],
                     bias_strides[-2:],
-                    (0, output_strides[-1]) if compact_queries else output_strides[-2:],
+                    (0, output_strides_b[-1]) if compact_queries else output_strides_b[-2:],
                 ),
-            )
-            partials = (
-                torch.empty((group_parts, *grad_bias.shape), device=grad_bias.device, dtype=torch.float32)
-                if group_parts > 1
-                else grad_bias
             )
             _launch_grid_pages(
                 kernel._flash_attention_grad_bias.run,
@@ -804,8 +611,9 @@ def run_attention_backward(
                 bias,
                 lse,
                 delta,
-                grad_output,
-                partials,
+                upstream,
+                accum_buf,
+                grad_bias,
                 *problem.query_strides,
                 *problem.key_strides,
                 *problem.value_strides,
@@ -814,9 +622,9 @@ def run_attention_backward(
                 bias_strides[0],
                 *bias_strides[2:],
                 *attention_lse_strides(lse),
-                *grad_output_strides,
-                output_strides[0],
-                *output_strides[2:],
+                *upstream_strides,
+                output_strides_b[0],
+                *output_strides_b[2:],
                 problem.num_groups,
                 problem.query_length,
                 problem.key_length,
@@ -824,55 +632,117 @@ def run_attention_backward(
                 problem.head_size,
                 effective_scale,
                 problem.mask_kind,
-                problem.query_length % grad_bias_block_query == 0,
+                problem.query_length % grad_bias_tile.block_query == 0,
                 problem.key_length % grad_bias_block_key == 0,
                 problem.head_size % grad_bias_tile.block_channel == 0,
-                grad_bias_block_query,
+                grad_bias_tile.block_query,
                 grad_bias_block_key,
                 grad_bias_tile.block_channel,
                 input_precision=precision,
-                group_parts=group_parts,
-                partial_stride=grad_bias.numel() if group_parts > 1 else 0,
-                staged_shared=staged is not None,
                 value_feature=bias_value_feature,
                 include_full_bias=include_full_bias,
                 bias_groups=owners,
                 tasks=tasks if include_full_bias else 0,
                 bias_group_stride=bias_strides[1] if include_full_bias else 0,
-                grad_bias_group_stride=output_strides[1] if include_full_bias else 0,
+                grad_bias_group_stride=output_strides_b[1] if include_full_bias else 0,
                 compact_heads=compact_heads,
                 compact_queries=compact_queries,
                 batch_count=problem.batch_size if broadcast_batches else 1,
                 broadcast_batches=broadcast_batches,
-                query_parts=grad_bias.shape[-2] if compact_queries else 1,
+                accumulate=accumulate_bias,
+                final_store=final_bias_store,
                 wide_offsets=wide_offsets,
                 num_warps=grad_bias_tile.num_warps,
                 maxnreg=grad_bias_tile.maxnreg,
-                num_stages=grad_bias_stages,
+                num_stages=grad_bias_tile.num_stages,
                 grid=physical_grid,
                 warmup=False,
             )
-            if group_parts > 1:
-                _launch_grid_pages(
-                    kernel._reduce_attention_bias_parts.run,
-                    partials,
-                    grad_bias,
-                    grad_bias.numel(),
-                    group_parts=group_parts,
-                    block_size=256,
-                    grid=((grad_bias.numel() + 255) // 256,),
-                    warmup=False,
-                )
 
         if zero_bias_gradient:
             assert bias is not None
-            grad_bias = torch.zeros_like(bias, memory_format=torch.contiguous_format)
-        if compact_queries:
-            assert grad_bias is not None
-            grad_bias = grad_bias.sum(dim=-2, keepdim=True)
+            if not accumulate_bias:
+                dst = bias_out if final_bias_store and bias_out is not None else bias_accum
+                if dst is not None:
+                    dst.zero_()
+                    grad_bias = dst
+                else:
+                    grad_bias = torch.zeros_like(bias, memory_format=torch.contiguous_format)
+            else:
+                grad_bias = bias_out if final_bias_store and bias_out is not None else bias_accum
         return (
             attention_score_result(query, contiguous=contiguous, zero=True) if zero_query else grad_query,
             attention_score_result(key, contiguous=contiguous, zero=True) if zero_key else grad_key,
             grad_value,
-            None if bias is None or grad_bias is None else grad_bias.to(bias.dtype),
+            grad_bias,
         )
+
+
+def _forward_plan(
+    backend: FlashAttentionBackend, problem: AttentionProblem, device: torch.device, precision: str
+) -> AttentionLaunchPlan:
+    target = cuda_device_caps_if_needed(
+        device,
+        backend.schedules.target_changes_plan(
+            problem,
+            (AttentionPhase.FORWARD,),
+            precision=precision,
+        ),
+    )
+    return backend.schedules.resolve(
+        problem,
+        AttentionPhase.FORWARD,
+        precision=precision,
+        target=target,
+    )
+
+
+def _attention_tile_grid(plan: AttentionLaunchPlan) -> tuple[int, ...]:
+    heads, tokens = plan.grid
+    if tokens <= CUDA_MAX_GRID_YZ:
+        return heads, tokens
+    return heads, CUDA_MAX_GRID_YZ, _ceil_div(tokens, CUDA_MAX_GRID_YZ)
+
+
+def _grid_pages(grid: tuple[int, ...]):
+    x, y, z = (*grid, 1, 1, 1)[:3]
+    if _grid_3d_fits((x, y, z)):
+        yield grid, (None, None, None)
+        return
+    limits = (CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, CUDA_MAX_GRID_YZ)[: len(grid)]
+    for starts in product(*(range(0, extent, limit) for extent, limit in zip(grid, limits, strict=True))):
+        physical = tuple(min(extent - start, limit) for extent, limit, start in zip(grid, limits, starts, strict=True))
+        offsets = tuple(start or None for start in starts) + (None,) * (3 - len(starts))
+        yield physical, offsets
+
+
+def _launch_grid_pages(launch, *operands, grid, **options):
+    for physical, offsets in _grid_pages(grid):
+        launch(*operands, grid_offsets=offsets, grid=physical, **options)
+
+
+def _launch_attention_tile(phase, operands, config, *, grid, **options):
+    config = attention_tile_config(*config)
+    for physical, offsets in _grid_pages(grid):
+        kernel.masked_attention_tile.run(phase, (*operands, offsets), config, grid=physical, **options)
+
+
+def _requires_wide_offsets(
+    problem: AttentionProblem,
+    block_query: int,
+    block_key: int,
+    block_channel: int,
+    *,
+    query_views: tuple[Strides5, ...],
+    key_views: tuple[Strides5, ...] = (),
+    pair_views: tuple[tuple[int, int], ...] = (),
+) -> bool:
+    queries = _ceil_div(problem.query_length, block_query) * block_query - 1
+    keys = _ceil_div(problem.key_length, block_key) * block_key - 1
+    channels = _ceil_div(problem.head_size, block_channel) * block_channel - 1
+    spans = (
+        *(queries * abs(strides[2]) + channels * abs(strides[4]) for strides in query_views),
+        *(keys * abs(strides[2]) + channels * abs(strides[4]) for strides in key_views),
+        *(queries * abs(query_stride) + keys * abs(key_stride) for query_stride, key_stride in pair_views),
+    )
+    return max(queries + 1, keys + 1 if key_views else 0, *spans) > INT32_MAX

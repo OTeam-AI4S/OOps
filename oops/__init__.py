@@ -31,6 +31,7 @@ from .atom.window.token_pair_to_atom_window_gather import token_pair_to_atom_win
 from .attention.gate.gate_attention_output import gate_attention_output
 from .attention.pair_bias.gated_pair_bias_attention import gated_pair_bias_attention
 from .attention.pair_bias.pair_bias_attention import pair_bias_attention
+from .attention.triangle.triangle_attention import triangle_attention
 from .equivariant.clebsch_gordan import clebsch_gordan
 from .equivariant.se3_basis.se3_basis import se3_basis
 from .equivariant.spherical_harmonics.spherical_harmonics import spherical_harmonics
@@ -85,6 +86,7 @@ __all__ = [
     "token_pair_to_atom_window_gather",
     "token_to_atom_broadcast",
     "transition",
+    "triangle_attention",
     "triangle_multiplication",
     "validate_atom_to_token",
     "validate_csr_metadata",

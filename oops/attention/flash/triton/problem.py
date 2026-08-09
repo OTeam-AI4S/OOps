@@ -34,8 +34,7 @@ from oops.attention._layout import compact_attention_view
 from oops.core.launch import validate_positive_parameters
 from oops.runtime import (
     STANDARD_FLOAT_DTYPES,
-    is_compiling,
-    is_external_fake,
+    is_tracing,
     require_shape,
     tensors_share_device,
 )
@@ -47,7 +46,6 @@ from ..qkv import degenerate_shape, degenerate_strides
 MIN_BLOCK_CHANNEL = 16
 
 SUPPORTED_DTYPES = STANDARD_FLOAT_DTYPES
-BIAS_PARTIAL_WORKSPACE_BYTES = 16 << 20
 
 
 def block_channel_size(head_size: int) -> int:
@@ -60,25 +58,19 @@ def resolve_scale(head_size: int, scale: float | None) -> float:
 
 def empty_attention_gradient(
     operand: Tensor,
-    block_channel: int,
     *,
     out: Tensor | None = None,
     memory_format: torch.memory_format = torch.preserve_format,
 ) -> Tensor:
-    dtype = torch.float32 if operand.shape[-1] > block_channel else operand.dtype
     return (
         out
-        if out is not None and out.dtype == dtype
-        else torch.empty_like(operand, dtype=dtype, memory_format=memory_format)
+        if out is not None and out.dtype == operand.dtype
+        else torch.empty_like(operand, memory_format=memory_format)
     )
 
 
 def zero_attention_gradient(operand: Tensor) -> Tensor:
     return torch.zeros((), device=operand.device, dtype=operand.dtype).expand(operand.shape)
-
-
-def cast_attention_gradient(gradient: Tensor | None, dtype: torch.dtype) -> Tensor | None:
-    return gradient.to(dtype) if gradient is not None and gradient.dtype != dtype else gradient
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,7 +218,7 @@ def supports_head_major_qkv(query: Tensor, key: Tensor, value: Tensor) -> bool:
         value.shape[-1] == query.shape[-1],
         value.shape[-2] == key.shape[-2],
     ]
-    if is_compiling() or is_external_fake(query):
+    if is_tracing(query):
         for relation in relations:
             if relation is False:
                 return False
@@ -255,7 +247,7 @@ def supports_pair_mask(query: Tensor, key: Tensor, mask: Tensor | None) -> bool:
         relations.append((shape[-2] == 1) | (shape[-2] == query.shape[-2]))
     if has_heads:
         relations.append((shape[-3] == 1) | (shape[-3] == heads))
-    if is_compiling() or is_external_fake(query):
+    if is_tracing(query):
         for relation in relations:
             require_shape(relation, "attention mask axes must match Q/K or broadcast")
         return True
@@ -316,7 +308,7 @@ def supports_pair_bias(query: Tensor, key: Tensor, pair_bias: Tensor | None) -> 
         pair_bias.is_cuda and tensors_share_device(query, pair_bias) and supports_attention_bias_dtype(query, pair_bias)
     ):
         return False
-    if is_compiling() or is_external_fake(query):
+    if is_tracing(query):
         for size, target_size in zip(shape, target):
             require_shape((size == 1) | (size == target_size), "attention bias axes must match Q/K or broadcast")
         return True
