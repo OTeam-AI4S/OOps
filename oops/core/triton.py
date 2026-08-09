@@ -50,6 +50,30 @@ def decode_runtime_index(low, high):
 
 
 @triton.jit
+def paged_program_id(program_start):
+    program = tl.program_id(0).to(tl.int64)
+    if program_start is not None:
+        program += tl.cast(program_start, tl.int64)
+    return program
+
+
+@triton.jit
+def feature_tile_id():
+    return tl.program_id(1) + tl.program_id(2).to(tl.int64) * tl.num_programs(1)
+
+
+@triton.jit
+def row_offset(row, shape, strides):
+    offset = tl.full(row.shape, 0, tl.int64)
+    for axis in tl.static_range(len(shape) - 1, 0, -1):
+        offset += (row % shape[axis]) * strides[axis]
+        row //= shape[axis]
+    if len(shape):
+        offset += row * strides[0]
+    return offset
+
+
+@triton.jit
 def maximum_nan(left, right):
     return tl.maximum(left, right, propagate_nan=tl.PropagateNan.ALL)
 
@@ -73,17 +97,6 @@ def tile_loop_bound(size: tl.constexpr, block_size: tl.constexpr):
     # Include the increment after the last partial tile in the induction width.
     index_type: tl.constexpr = tl.int64 if size > (1 << 31) - block_size else tl.int32
     return tl.cast(size, index_type)
-
-
-@triton.jit
-def row_offset(row, shape, strides):
-    offset = tl.full(row.shape, 0, tl.int64)
-    for axis in tl.static_range(len(shape) - 1, 0, -1):
-        offset += (row % shape[axis]) * strides[axis]
-        row //= shape[axis]
-    if len(shape):
-        offset += row * strides[0]
-    return offset
 
 
 @triton.jit

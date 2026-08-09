@@ -29,11 +29,13 @@ from functools import cache
 import torch
 
 from oops.core import TargetDescriptor, TargetResources
+from oops.core._math import _ceil_div
 
 # CUDA launch-grid limits from the CUDA Programming Guide.
 CUDA_MAX_GRID_X = (1 << 31) - 1
 CUDA_MAX_GRID_YZ = (1 << 16) - 1
 INT32_MAX = (1 << 31) - 1
+MAX_FEATURE_TILES = CUDA_MAX_GRID_YZ * CUDA_MAX_GRID_YZ
 
 
 def launch_program_tiles(kernel_entry, programs: int, *args, grid_tail: tuple[int, ...] = (), **kwargs) -> None:
@@ -51,15 +53,18 @@ def launch_program_tiles(kernel_entry, programs: int, *args, grid_tail: tuple[in
         )
 
 
+def feature_grid(rows: int, tiles: int) -> tuple[int, int, int]:
+    planes = _ceil_div(tiles, CUDA_MAX_GRID_YZ)
+    return rows, _ceil_div(tiles, planes), planes
+
+
 def cuda_device_context(device: torch.device) -> AbstractContextManager[None]:
     r"""Run CUDA launches on the operand device and restore the caller's device."""
-
     return nullcontext() if device.index == torch.cuda.current_device() else torch.cuda.device(device)
 
 
 def cuda_device_caps(device: torch.device) -> TargetDescriptor:
     r"""Return device capabilities for an explicit or current CUDA device."""
-
     index = torch.cuda.current_device() if device.index is None else device.index
     if torch.compiler.is_compiling():
         return _read_cuda_device_caps(index)
@@ -68,8 +73,15 @@ def cuda_device_caps(device: torch.device) -> TargetDescriptor:
 
 def cuda_device_caps_if_needed(device: torch.device, needed: bool) -> TargetDescriptor | None:
     r"""Resolve a CUDA target only when a launch phase has device-specific deltas."""
-
     return cuda_device_caps(device) if needed else None
+
+
+def tiled_grid_dim_fits(length: int, block: int, limit: int) -> bool:
+    r"""Return whether ``ceil(length / block)`` is a valid non-negative grid dimension."""
+    if block <= 0 or limit < 0:
+        return False
+    # Keep symbolic lengths in an expression; Python branching would specialize them.
+    return (length >= 0) & (length <= limit * block)
 
 
 @cache
@@ -103,7 +115,6 @@ def _read_cuda_device_caps(index: int) -> TargetDescriptor:
 
 def _cuda_architecture_features(major: int, minor: int) -> frozenset[str]:
     r"""Return only CUDA ISA-family capabilities established by compute capability."""
-
     capability = (major, minor)
     features: set[str] = set()
     if capability >= (7, 0):
@@ -111,15 +122,6 @@ def _cuda_architecture_features(major: int, minor: int) -> frozenset[str]:
     if capability >= (8, 0):
         features.update(("bf16_tensor_core", "cp_async", "tf32_tensor_core"))
     return frozenset(features)
-
-
-def tiled_grid_dim_fits(length: int, block: int, limit: int) -> bool:
-    r"""Return whether ``ceil(length / block)`` is a valid non-negative grid dimension."""
-
-    if block <= 0 or limit < 0:
-        return False
-    # Keep symbolic lengths in an expression; Python branching would specialize them.
-    return (length >= 0) & (length <= limit * block)
 
 
 def _grid_3d_fits(grid: tuple[int, int, int]) -> bool:
