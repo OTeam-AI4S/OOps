@@ -25,6 +25,7 @@ from ._edition import _warn_internal_users
 from ._errors import OOpsUnsupportedError
 from ._version import __version__
 from .atom.layout import AtomTokenLayout, validate_atom_to_token
+from .atom.transfer.token_to_atom_broadcast import token_to_atom_broadcast
 from .atom.window.token_pair_to_atom_window_gather import token_pair_to_atom_window_gather
 from .feedforward.transition.transition import transition
 from .msa.outer_product_mean.outer_product_mean import outer_product_mean
@@ -50,6 +51,7 @@ __all__ = [
     "pair_weighted_average",
     "regular_csr_graph",
     "token_pair_to_atom_window_gather",
+    "token_to_atom_broadcast",
     "transition",
     "validate_atom_to_token",
     "validate_csr_metadata",
