@@ -96,6 +96,11 @@ def segmented_scan_add(left_start, left_value, right_start, right_value):
 
 
 @triton.jit
+def keyed_scan_add(left_key, left_value, right_key, right_value):
+    return right_key, tl.where(left_key == right_key, left_value + right_value, right_value)
+
+
+@triton.jit
 def add_rn(left, right):
     return tl.inline_asm_elementwise(
         "add.rn.f32 $0, $1, $2;", constraints="=f,f,f", args=[left, right], dtype=tl.float32, is_pure=True, pack=1

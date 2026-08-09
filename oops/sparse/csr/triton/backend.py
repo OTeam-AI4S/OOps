@@ -19,9 +19,12 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://oops.valtech.ai/about/license-faq/>.
 
-from __future__ import annotations
+"""Shared CSR sum execution."""
 
-from .backward import assignment_mean_backward
-from .forward import assignment_mean_forward, assignment_mean_metadata
+from . import generic as _generic
 
-__all__ = ["assignment_mean_backward", "assignment_mean_forward", "assignment_mean_metadata"]
+supports_reduction_layout = _generic._supports_reduction_layout
+rows_per_edge = _generic._rows_per_edge
+flat_features = _generic._flat_features
+sum_csr = _generic._sum_csr
+sum_backward_csr = _generic._sum_backward_csr

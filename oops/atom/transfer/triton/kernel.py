@@ -24,1720 +24,953 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from oops.core.triton import feature_tile_id, negate_float_bits, paged_program_id, row_offset
+from oops.core.triton import divide_rn, feature_tile_id, negate_float_bits, paged_program_id
 
 
 @triton.jit
-def _normalized_masked_atom_gradient(gradient, weight, denominator):
-    return gradient * (weight / denominator.to(weight.dtype))[:, None]
+def _coord_offset(index, SHAPE: tl.constexpr, STRIDES: tl.constexpr):
+    remaining = tl.cast(index, tl.int64)
+    offset = remaining * 0
+    for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+        offset += (remaining % SHAPE[axis]) * STRIDES[axis]
+        remaining //= SHAPE[axis]
+    return offset
 
 
 @triton.jit
-def _atom_mean_count_vjp(gradient, numerator, denominator):
-    return -gradient * ((numerator / denominator) / denominator)
+def _nested_point_offset(point, RECT_POINTS: tl.constexpr, BATCH_STRIDE: tl.constexpr, POINT_STRIDE: tl.constexpr):
+    if RECT_POINTS > 0:
+        return (point // RECT_POINTS) * BATCH_STRIDE + (point % RECT_POINTS) * POINT_STRIDE
+    else:
+        return point * POINT_STRIDE
 
 
 @triton.jit
-def _atom_segment_sources(start, positions, length, stride, permutation_ptr, has_permutation: tl.constexpr):
-    sources = start + positions * stride
-    if has_permutation:
-        sources = tl.load(permutation_ptr + sources, positions < length, other=0).to(tl.int64)
-    return sources
-
-
-@triton.jit
-def _add_unsigned_count_parts(lo_left, hi_left, lo_right, hi_right):
-    low = lo_left + lo_right
-    high = hi_left + hi_right + (low < lo_left).to(tl.int64)
-    return low, high
-
-
-@triton.jit
-def _add_unsigned_count_weights(low, high, weights, block_atoms: tl.constexpr):
-    part_low, part_high = tl.reduce(
-        (weights.to(tl.uint64), tl.full((block_atoms,), 0, tl.int64)), 0, _add_unsigned_count_parts
-    )
-    return _add_unsigned_count_parts(low, high, part_low, part_high)
-
-
-@triton.jit
-def _unsigned_count_to_float(low, high, work: tl.constexpr):
-    return high.to(work) * float(1 << 64) + low.to(work)
-
-
-@triton.jit
-def _atom_segment_count(
-    mask_ptr,
-    mask_row_stride,
-    start,
-    length,
-    stride,
-    accum_dtype: tl.constexpr,
-    block_atoms: tl.constexpr,
-    permutation_ptr=None,
-    has_permutation: tl.constexpr = False,
-):
-    mask_dtype: tl.constexpr = mask_ptr.dtype.element_ty
-    integer_count: tl.constexpr = mask_dtype.is_int() and (
-        mask_dtype.primitive_bitwidth <= 32 or mask_dtype == tl.int64
-    )
-    work: tl.constexpr = tl.int64 if integer_count else tl.float64 if mask_dtype == tl.float64 else accum_dtype
-    wide: tl.constexpr = mask_dtype == tl.uint64
-    count = tl.full((), 0, tl.uint64 if wide else work)
-    count_high = tl.full((), 0, tl.int64)
-    for first in range(0, length, block_atoms):
-        positions = first + tl.arange(0, block_atoms).to(tl.int64)
-        sources = _atom_segment_sources(start, positions, length, stride, permutation_ptr, has_permutation)
-        weights = tl.load(mask_ptr + sources * mask_row_stride, positions < length, other=0)
-        if wide:
-            count, count_high = _add_unsigned_count_weights(count, count_high, weights, block_atoms)
+def _load_maybe_neg(ptr, mask, NEGATIVE: tl.constexpr):
+    value = tl.load(ptr, mask, 0)
+    if NEGATIVE:
+        if value.dtype.is_floating():
+            value = negate_float_bits(value)
         else:
-            count += tl.sum(weights.to(work), 0, dtype=work)
-    if wide:
-        count = _unsigned_count_to_float(count, count_high, work)
-    return count
+            value = (-value).to(value.dtype)
+    return value
 
 
 @triton.jit
-def _atom_segment_reduce(
+def _storage_cast(value, destination: tl.constexpr):
+    if value.dtype == tl.float64 and (destination == tl.float16 or destination == tl.bfloat16):
+        return value.to(tl.float32).to(destination)
+    else:
+        return value.to(destination)
+
+
+@triton.jit
+def _nested_clamp_token(
+    atom_idx, local_tok, active, atom_offsets_ptr, token_offsets_ptr, batch_samples, STEPS: tl.constexpr
+):
+    low = tl.full(atom_idx.shape, 0, tl.int64)
+    high = tl.full(atom_idx.shape, batch_samples, tl.int64)
+    for _ in tl.static_range(STEPS):
+        in_range = active & (low < high)
+        mid = low + (high - low) // 2
+        boundary = tl.load(atom_offsets_ptr + mid + 1, in_range, 0).to(tl.int64)
+        above = in_range & (atom_idx >= boundary)
+        low = tl.where(above, mid + 1, low)
+        high = tl.where(in_range & ~above, mid, high)
+    start = tl.load(token_offsets_ptr + low, active, 0).to(tl.int64)
+    end = tl.load(token_offsets_ptr + low + 1, active, 0).to(tl.int64)
+    return start + tl.minimum(tl.maximum(local_tok, 0), end - start - 1)
+
+
+@triton.jit(do_not_specialize=("total_atom_rows", "atoms", "tokens", "channels", "batch_samples", "program_start"))
+def token_to_atom_gather(
+    token_ptr,
+    mapping_ptr,
+    atom_offsets_ptr,
+    token_offsets_ptr,
+    out_ptr,
+    total_atom_rows,
+    atoms,
+    tokens,
+    channels,
+    batch_samples,
+    BLOCK_A: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    NESTED: tl.constexpr = False,
+    REGULAR_WIDTH: tl.constexpr = 0,
+    SAMPLES: tl.constexpr = 1,
+    STEPS: tl.constexpr = 1,
+    MAP_BATCH_REPEAT: tl.constexpr = 1,
+    MAP_PREFIX: tl.constexpr = (),
+    MAP_PREFIX_STRIDES: tl.constexpr = (),
+    MAP_RECT_POINTS: tl.constexpr = 0,
+    MAP_BATCH_STRIDE: tl.constexpr = 0,
+    MAP_ATOM_STRIDE: tl.constexpr = 1,
+    TOK_PREFIX: tl.constexpr = (),
+    TOK_PREFIX_STRIDES: tl.constexpr = (),
+    TOK_RECT_POINTS: tl.constexpr = 0,
+    TOK_BATCH_STRIDE: tl.constexpr = 0,
+    TOK_ROW_STRIDE: tl.constexpr = 1,
+    TOK_SAMPLE_STRIDE: tl.constexpr = 0,
+    TOK_COL_STRIDE: tl.constexpr = 1,
+    NEG_TOKEN: tl.constexpr = False,
+    NEG_MAP: tl.constexpr = False,
+    program_start=None,
+) -> None:
+    row_tile = paged_program_id(program_start)
+    c_tile = feature_tile_id()
+    channels_i64 = tl.cast(channels, tl.int64)
+    if c_tile * BLOCK_C >= channels_i64:
+        return
+    row = row_tile * BLOCK_A + tl.arange(0, BLOCK_A).to(tl.int64)
+    row_mask = row < total_atom_rows
+    c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+    c_mask = c_offs < channels_i64
+
+    if NESTED:
+        atom_idx = row // SAMPLES
+        sample_idx = row % SAMPLES
+        map_addr = _nested_point_offset(atom_idx, MAP_RECT_POINTS, MAP_BATCH_STRIDE, MAP_ATOM_STRIDE)
+        local_tok = _load_maybe_neg(mapping_ptr + map_addr, row_mask, NEG_MAP).to(tl.int64)
+        tok = _nested_clamp_token(
+            atom_idx,
+            local_tok,
+            row_mask,
+            atom_offsets_ptr,
+            token_offsets_ptr,
+            tl.cast(batch_samples, tl.int64),
+            STEPS,
+        )
+        tok_base = (
+            _nested_point_offset(tok, TOK_RECT_POINTS, TOK_BATCH_STRIDE, TOK_ROW_STRIDE)
+            + sample_idx * TOK_SAMPLE_STRIDE
+        )
+    else:
+        atoms_i64 = tl.cast(atoms, tl.int64)
+        tokens_i64 = tl.cast(tokens, tl.int64)
+        batch = row // atoms_i64
+        atom_idx = row % atoms_i64
+        if REGULAR_WIDTH > 0:
+            tok = atom_idx // REGULAR_WIDTH
+        else:
+            map_batch = batch // MAP_BATCH_REPEAT
+            map_addr = _coord_offset(map_batch, MAP_PREFIX, MAP_PREFIX_STRIDES) + atom_idx * MAP_ATOM_STRIDE
+            raw_tok = _load_maybe_neg(mapping_ptr + map_addr, row_mask, NEG_MAP).to(tl.int64)
+            tok = tl.minimum(tl.maximum(raw_tok, 0), tokens_i64 - 1)
+        tok_base = _coord_offset(batch, TOK_PREFIX, TOK_PREFIX_STRIDES) + tok * TOK_ROW_STRIDE
+
+    active = row_mask[:, None] & c_mask[None, :]
+    vals = _load_maybe_neg(token_ptr + tok_base[:, None] + c_offs[None, :] * TOK_COL_STRIDE, active, NEG_TOKEN)
+    tl.store(out_ptr + row[:, None] * channels_i64 + c_offs[None, :], vals, active)
+
+
+@triton.jit(do_not_specialize=("segment_rows", "atoms", "tokens", "channels", "program_start"))
+def atom_to_token_forward(
     atom_ptr,
     mask_ptr,
-    atom_row_stride,
-    mask_row_stride,
-    start,
-    length,
-    stride,
-    channel_offsets,
-    channel_mask,
-    has_atom_mask: tl.constexpr,
-    block_atoms: tl.constexpr,
-    block_channels: tl.constexpr,
-    permutation_ptr=None,
-    has_permutation: tl.constexpr = False,
-    need_count: tl.constexpr = True,
-    count_words: tl.constexpr = 0,
-    accum_dtype: tl.constexpr = tl.float32,
-):
-    mask_dtype: tl.constexpr = mask_ptr.dtype.element_ty
-    work: tl.constexpr = tl.float64 if has_atom_mask and mask_dtype == tl.float64 else accum_dtype
-    integer_count: tl.constexpr = (
-        has_atom_mask and mask_dtype.is_int() and (mask_dtype.primitive_bitwidth <= 32 or mask_dtype == tl.int64)
-    )
-    count_dtype: tl.constexpr = tl.int64 if integer_count else work
-    wide: tl.constexpr = count_words == 2 or (has_atom_mask and mask_dtype == tl.uint64)
-    numerator = tl.zeros((block_channels,), work)
-    count = tl.full((), 0, tl.uint64 if wide else count_dtype)
-    count_high = tl.full((), 0, tl.int64)
-    for first in range(0, length, block_atoms):
-        positions = first + tl.arange(0, block_atoms).to(tl.int64)
-        sources = _atom_segment_sources(start, positions, length, stride, permutation_ptr, has_permutation)
-        active = positions < length
-        values = tl.load(
-            atom_ptr + sources[:, None] * atom_row_stride + channel_offsets[None, :],
-            active[:, None] & channel_mask[None, :],
-            other=0,
+    token_offsets_ptr,
+    permutation_ptr,
+    out_ptr,
+    counts_ptr,
+    numerators_ptr,
+    segment_rows,
+    atoms,
+    tokens,
+    channels,
+    BLOCK_A: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    DOUBLE: tl.constexpr = False,
+    NESTED: tl.constexpr = False,
+    REGULAR_WIDTH: tl.constexpr = 0,
+    HAS_PERMUTATION: tl.constexpr = False,
+    HAS_MASK: tl.constexpr = False,
+    MASK_IS_INT: tl.constexpr = False,
+    MASK_IS_UINT64: tl.constexpr = False,
+    NORMALIZE: tl.constexpr = False,
+    DENOMINATOR_OFFSET: tl.constexpr = 0.0,
+    SAVE_COUNT: tl.constexpr = False,
+    SAVE_NUMERATOR: tl.constexpr = False,
+    SAMPLES: tl.constexpr = 1,
+    MASK_SAMPLES: tl.constexpr = 1,
+    MAP_BATCH_REPEAT: tl.constexpr = 1,
+    OFFSETS_STRIDE: tl.constexpr = 1,
+    ATOM_PREFIX: tl.constexpr = (),
+    ATOM_PREFIX_STRIDES: tl.constexpr = (),
+    ATOM_RECT_POINTS: tl.constexpr = 0,
+    ATOM_BATCH_STRIDE: tl.constexpr = 0,
+    ATOM_ROW_STRIDE: tl.constexpr = 1,
+    ATOM_SAMPLE_STRIDE: tl.constexpr = 0,
+    ATOM_COL_STRIDE: tl.constexpr = 1,
+    MASK_PREFIX: tl.constexpr = (),
+    MASK_PREFIX_STRIDES: tl.constexpr = (),
+    MASK_RECT_POINTS: tl.constexpr = 0,
+    MASK_BATCH_STRIDE: tl.constexpr = 0,
+    MASK_ATOM_STRIDE: tl.constexpr = 1,
+    MASK_SAMPLE_STRIDE: tl.constexpr = 0,
+    NEG_ATOM: tl.constexpr = False,
+    NEG_MASK: tl.constexpr = False,
+    program_start=None,
+) -> None:
+    segment = paged_program_id(program_start)
+    if segment >= segment_rows:
+        return
+    c_tile = feature_tile_id()
+    channels_i64 = tl.cast(channels, tl.int64)
+    if c_tile * BLOCK_C >= channels_i64:
+        return
+    c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+    c_mask = c_offs < channels_i64
+
+    work: tl.constexpr = tl.float64 if DOUBLE else tl.float32
+    count_dtype: tl.constexpr = tl.uint64 if MASK_IS_UINT64 else (tl.int64 if MASK_IS_INT else work)
+    need_count: tl.constexpr = NORMALIZE or SAVE_COUNT
+
+    if NESTED:
+        tok = segment // SAMPLES
+        sample_idx = segment % SAMPLES
+        start = tl.load(token_offsets_ptr + tok).to(tl.int64)
+        end = tl.load(token_offsets_ptr + tok + 1).to(tl.int64)
+        length = end - start
+        perm_base = tl.full((), 0, tl.int64)
+        atom_batch_off = tl.full((), 0, tl.int64)
+        mask_batch_off = tl.full((), 0, tl.int64)
+    else:
+        tokens_i64 = tl.cast(tokens, tl.int64)
+        atoms_i64 = tl.cast(atoms, tl.int64)
+        batch = segment // tokens_i64
+        tok = segment % tokens_i64
+        sample_idx = tl.full((), 0, tl.int64)
+        atom_batch_off = _coord_offset(batch, ATOM_PREFIX, ATOM_PREFIX_STRIDES)
+        if HAS_MASK:
+            mask_batch_off = _coord_offset(batch, MASK_PREFIX, MASK_PREFIX_STRIDES)
+        else:
+            mask_batch_off = tl.full((), 0, tl.int64)
+        if REGULAR_WIDTH > 0:
+            start = tok * REGULAR_WIDTH
+            length = tl.cast(REGULAR_WIDTH, tl.int64)
+            perm_base = tl.full((), 0, tl.int64)
+        else:
+            map_batch = batch // MAP_BATCH_REPEAT
+            off_idx = (map_batch * (tokens_i64 + 1) + tok) * OFFSETS_STRIDE
+            start = tl.load(token_offsets_ptr + off_idx).to(tl.int64)
+            end = tl.load(token_offsets_ptr + off_idx + OFFSETS_STRIDE).to(tl.int64)
+            length = end - start
+            perm_base = map_batch * atoms_i64
+
+    numerator = tl.zeros((BLOCK_C,), dtype=work)
+    count = tl.full((), 0, count_dtype)
+
+    for first in range(0, length, BLOCK_A):
+        pos = first + tl.arange(0, BLOCK_A).to(tl.int64)
+        a_active = pos < length
+        if HAS_PERMUTATION:
+            src = tl.load(permutation_ptr + perm_base + start + pos, a_active, 0).to(tl.int64)
+        else:
+            src = start + pos
+
+        if NESTED:
+            atom_row_off = (
+                _nested_point_offset(src, ATOM_RECT_POINTS, ATOM_BATCH_STRIDE, ATOM_ROW_STRIDE)
+                + sample_idx * ATOM_SAMPLE_STRIDE
+            )
+            if HAS_MASK:
+                mask_off = (
+                    _nested_point_offset(src, MASK_RECT_POINTS, MASK_BATCH_STRIDE, MASK_ATOM_STRIDE)
+                    + (sample_idx % MASK_SAMPLES) * MASK_SAMPLE_STRIDE
+                )
+        else:
+            atom_row_off = atom_batch_off + src * ATOM_ROW_STRIDE
+            if HAS_MASK:
+                mask_off = mask_batch_off + src * MASK_ATOM_STRIDE
+
+        values = _load_maybe_neg(
+            atom_ptr + atom_row_off[:, None] + c_offs[None, :] * ATOM_COL_STRIDE,
+            a_active[:, None] & c_mask[None, :],
+            NEG_ATOM,
         ).to(work)
-        if has_atom_mask:
-            raw_weights = tl.load(mask_ptr + sources * mask_row_stride, active, other=0)
-            weights = raw_weights.to(work)
-            weighted_values = tl.where(raw_weights[:, None] != 0, values * weights[:, None], 0)
-            numerator += tl.sum(weighted_values, 0, dtype=work)
+        if HAS_MASK:
+            raw_w = _load_maybe_neg(mask_ptr + mask_off, a_active, NEG_MASK)
+            w = raw_w.to(work)
+            weighted = tl.where(raw_w[:, None] != 0, values * w[:, None], 0.0)
+            numerator += tl.sum(weighted, 0, dtype=work)
             if need_count:
-                if wide:
-                    count, count_high = _add_unsigned_count_weights(count, count_high, raw_weights, block_atoms)
-                elif integer_count:
-                    count += tl.sum(raw_weights, 0, dtype=count_dtype)
+                if MASK_IS_INT or MASK_IS_UINT64:
+                    count += tl.sum(raw_w.to(count_dtype), 0, dtype=count_dtype)
                 else:
-                    count += tl.sum(weights, 0, dtype=count_dtype)
+                    count += tl.sum(w, 0, dtype=work)
         else:
             numerator += tl.sum(values, 0, dtype=work)
-    if not has_atom_mask:
-        count = tl.cast(length, work)
-    if wide and count_words == 0:
-        count = _unsigned_count_to_float(count, count_high, work)
-    return numerator, count, count_high
 
-
-@triton.jit
-def _atom_segment_reduce_for_tile(
-    operands,
-    permutation,
-    count_active,
-    has_atom_mask: tl.constexpr,
-    block_atoms: tl.constexpr,
-    block_channels: tl.constexpr,
-    has_permutation: tl.constexpr,
-    count_words: tl.constexpr,
-):
-    if count_active:
-        result = _atom_segment_reduce(
-            *operands,
-            has_atom_mask=has_atom_mask,
-            block_atoms=block_atoms,
-            block_channels=block_channels,
-            permutation_ptr=permutation,
-            has_permutation=has_permutation,
-            need_count=True,
-            count_words=count_words,
-        )
+    if HAS_MASK:
+        count_work = count.to(work)
     else:
-        result = _atom_segment_reduce(
-            *operands,
-            has_atom_mask=has_atom_mask,
-            block_atoms=block_atoms,
-            block_channels=block_channels,
-            permutation_ptr=permutation,
-            has_permutation=has_permutation,
-            need_count=False,
-            count_words=count_words,
-        )
-    return result
+        count_work = length.to(work)
 
+    if SAVE_NUMERATOR:
+        tl.store(numerators_ptr + segment * channels_i64 + c_offs, numerator, c_mask)
+    if SAVE_COUNT:
+        tl.store(counts_ptr + segment, count_work, mask=c_tile == 0)
 
-@triton.jit
-def _store_atom_partial_count(
-    partial,
-    partial_count,
-    base,
-    segment,
-    part,
-    channels,
-    count,
-    count_high,
-    parts: tl.constexpr,
-    count_words: tl.constexpr,
-    active,
-):
-    if count_words:
-        offset = segment * (count_words * parts) + part
-        tl.store(partial_count + offset, tl.cast(count, tl.int64), active)
-        if count_words == 2:
-            tl.store(partial_count + offset + parts, count_high, active)
-    else:
-        tl.store(partial + base + channels * parts, count, active)
-
-
-@triton.jit
-def _merge_atom_partial_count(
-    partial,
-    partial_count,
-    base,
-    segment,
-    part,
-    channels,
-    parts: tl.constexpr,
-    count_words: tl.constexpr,
-    work: tl.constexpr,
-):
-    active = part < parts
-    if count_words:
-        offset = segment * (count_words * parts) + part
-        low = tl.load(partial_count + offset, active, 0)
-        if count_words == 2:
-            high = tl.load(partial_count + offset + parts, active, 0)
-            low, high = tl.reduce((low.to(tl.uint64, bitcast=True), high), 0, _add_unsigned_count_parts)
-            count = _unsigned_count_to_float(low, high, work)
-        else:
-            count = tl.sum(low, 0, dtype=tl.int64)
-    else:
-        count = tl.sum(tl.load(partial + base + channels * parts + part, active, 0), 0).to(work)
-    return count
-
-
-@triton.jit
-def _atom_segment_denominator(count, length, offset: tl.constexpr, dtype: tl.constexpr, use_length: tl.constexpr):
-    if use_length:
-        count = length.to(dtype)
-    elif count.dtype.is_int():
-        count = count.to(dtype)
-    return tl.where(count > 0, count + tl.full((), offset, count.dtype), 1.0)
-
-
-@triton.jit
-def _atom_segment_forward(
-    atom_ptr,
-    mask_ptr,
-    out_ptr,
-    channels,
-    atom_row_stride,
-    mask_row_stride,
-    start,
-    length,
-    stride,
-    has_atom_mask: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    accumulate_fp32: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    permutation_ptr=None,
-    has_permutation: tl.constexpr = False,
-    statistics_numerator_ptr=None,
-    statistics_count_ptr=None,
-):
-    channel_tile = feature_tile_id()
-    channel_offsets = channel_tile * block_channels + tl.arange(0, block_channels)
-    channel_mask = channel_offsets < channels
-    accum_dtype: tl.constexpr = tl.float32 if accumulate_fp32 else out_ptr.dtype.element_ty
-    numerator, count, _ = _atom_segment_reduce(
-        atom_ptr,
-        mask_ptr,
-        atom_row_stride,
-        mask_row_stride,
-        start,
-        length,
-        stride,
-        channel_offsets,
-        channel_mask,
-        has_atom_mask,
-        block_atoms,
-        block_channels,
-        permutation_ptr,
-        has_permutation,
-        need_count=normalize or statistics_count_ptr is not None,
-        accum_dtype=accum_dtype,
-    )
-    if statistics_numerator_ptr is not None:
-        tl.store(statistics_numerator_ptr + channel_offsets, numerator, channel_mask)
-    if statistics_count_ptr is not None:
-        tl.store(statistics_count_ptr, count, mask=channel_tile == 0)
-    if normalize:
-        denominator = _atom_segment_denominator(count, length, denominator_offset, accum_dtype, not has_atom_mask)
-        result = numerator / denominator
+    if NORMALIZE:
+        denom = tl.where(count_work > 0, count_work + tl.full((), DENOMINATOR_OFFSET, work), 1.0)
+        result = numerator / denom
     else:
         result = numerator
-    tl.store(out_ptr + channel_offsets, result, channel_mask)
+    tl.store(out_ptr + segment * channels_i64 + c_offs, _storage_cast(result, out_ptr.dtype.element_ty), c_mask)
 
 
 @triton.jit
-def _atom_segment_backward(
-    grad_out_ptr,
+def _resolve_backward_rows(
+    row,
+    row_mask,
+    sample_idx,
+    atoms,
+    tokens,
+    batch_samples,
+    mapping_ptr,
+    atom_offsets_ptr,
+    token_offsets_ptr,
+    NESTED: tl.constexpr,
+    REGULAR_WIDTH: tl.constexpr,
+    SAMPLES: tl.constexpr,
+    MASK_SAMPLES: tl.constexpr,
+    STEPS: tl.constexpr,
+    MAP_BATCH_REPEAT: tl.constexpr,
+    MAP_PREFIX: tl.constexpr,
+    MAP_PREFIX_STRIDES: tl.constexpr,
+    MAP_RECT_POINTS: tl.constexpr,
+    MAP_BATCH_STRIDE: tl.constexpr,
+    MAP_ATOM_STRIDE: tl.constexpr,
+    ATOM_PREFIX: tl.constexpr,
+    ATOM_PREFIX_STRIDES: tl.constexpr,
+    ATOM_RECT_POINTS: tl.constexpr,
+    ATOM_BATCH_STRIDE: tl.constexpr,
+    ATOM_ROW_STRIDE: tl.constexpr,
+    ATOM_SAMPLE_STRIDE: tl.constexpr,
+    MASK_PREFIX: tl.constexpr,
+    MASK_PREFIX_STRIDES: tl.constexpr,
+    MASK_RECT_POINTS: tl.constexpr,
+    MASK_BATCH_STRIDE: tl.constexpr,
+    MASK_ATOM_STRIDE: tl.constexpr,
+    MASK_SAMPLE_STRIDE: tl.constexpr,
+    UP_PREFIX: tl.constexpr,
+    UP_PREFIX_STRIDES: tl.constexpr,
+    UP_ROW_STRIDE: tl.constexpr,
+    UP_SAMPLE_STRIDE: tl.constexpr,
+    NEG_MAP: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+):
+    if NESTED:
+        atom_idx = row
+        map_addr = _nested_point_offset(atom_idx, MAP_RECT_POINTS, MAP_BATCH_STRIDE, MAP_ATOM_STRIDE)
+        local_tok = _load_maybe_neg(mapping_ptr + map_addr, row_mask, NEG_MAP).to(tl.int64)
+        tok = _nested_clamp_token(
+            atom_idx,
+            local_tok,
+            row_mask,
+            atom_offsets_ptr,
+            token_offsets_ptr,
+            tl.cast(batch_samples, tl.int64),
+            STEPS,
+        )
+        token_segment = tok * SAMPLES + sample_idx
+        grad_atom_row = atom_idx * SAMPLES + sample_idx
+        atom_row_off = (
+            _nested_point_offset(atom_idx, ATOM_RECT_POINTS, ATOM_BATCH_STRIDE, ATOM_ROW_STRIDE)
+            + sample_idx * ATOM_SAMPLE_STRIDE
+        )
+        if HAS_MASK:
+            mask_off = (
+                _nested_point_offset(atom_idx, MASK_RECT_POINTS, MASK_BATCH_STRIDE, MASK_ATOM_STRIDE)
+                + (sample_idx % MASK_SAMPLES) * MASK_SAMPLE_STRIDE
+            )
+        else:
+            mask_off = tl.full(row.shape, 0, tl.int64)
+        up_row_off = tok * UP_ROW_STRIDE + sample_idx * UP_SAMPLE_STRIDE
+    else:
+        atoms_i64 = tl.cast(atoms, tl.int64)
+        tokens_i64 = tl.cast(tokens, tl.int64)
+        batch = row // atoms_i64
+        atom_idx = row % atoms_i64
+        if REGULAR_WIDTH > 0:
+            tok = atom_idx // REGULAR_WIDTH
+        else:
+            map_batch = batch // MAP_BATCH_REPEAT
+            map_addr = _coord_offset(map_batch, MAP_PREFIX, MAP_PREFIX_STRIDES) + atom_idx * MAP_ATOM_STRIDE
+            raw_tok = _load_maybe_neg(mapping_ptr + map_addr, row_mask, NEG_MAP).to(tl.int64)
+            tok = tl.minimum(tl.maximum(raw_tok, 0), tokens_i64 - 1)
+        token_segment = batch * tokens_i64 + tok
+        grad_atom_row = row
+        atom_row_off = _coord_offset(batch, ATOM_PREFIX, ATOM_PREFIX_STRIDES) + atom_idx * ATOM_ROW_STRIDE
+        if HAS_MASK:
+            mask_off = _coord_offset(batch, MASK_PREFIX, MASK_PREFIX_STRIDES) + atom_idx * MASK_ATOM_STRIDE
+        else:
+            mask_off = tl.full(row.shape, 0, tl.int64)
+        up_row_off = _coord_offset(batch, UP_PREFIX, UP_PREFIX_STRIDES) + tok * UP_ROW_STRIDE
+    return token_segment, grad_atom_row, atom_row_off, mask_off, up_row_off
+
+
+@triton.jit(do_not_specialize=("total_rows", "atoms", "tokens", "channels", "batch_samples", "program_start"))
+def atom_to_token_backward(
+    upstream_ptr,
+    atom_ptr,
     mask_ptr,
-    grad_atom_ptr,
-    channels,
-    atom_row_stride,
-    mask_row_stride,
-    start,
-    length,
-    stride,
-    has_atom_mask: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    accumulate_fp32: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    permutation_ptr=None,
-    has_permutation: tl.constexpr = False,
-    grad_channel_stride: tl.constexpr = 1,
-    grad_negative: tl.constexpr = False,
-):
-    channel_offsets = feature_tile_id() * block_channels + tl.arange(0, block_channels)
-    channel_mask = channel_offsets < channels
-    atom_work: tl.constexpr = tl.float32 if accumulate_fp32 else grad_atom_ptr.dtype.element_ty
-    accum_dtype: tl.constexpr = tl.float64 if has_atom_mask and mask_ptr.dtype.element_ty == tl.float64 else atom_work
-    grad = tl.load(grad_out_ptr + channel_offsets * grad_channel_stride, channel_mask, other=0)
-    if grad_negative:
-        grad = negate_float_bits(grad)
-    grad = grad.to(accum_dtype)
-    if normalize:
-        if has_atom_mask:
-            count = _atom_segment_count(
-                mask_ptr,
-                mask_row_stride,
-                start,
-                length,
-                stride,
-                accum_dtype,
-                block_atoms,
-                permutation_ptr,
-                has_permutation,
-            )
-        else:
-            count = tl.cast(length, accum_dtype)
-        denominator = _atom_segment_denominator(count, length, denominator_offset, accum_dtype, not has_atom_mask)
-    for first in range(0, length, block_atoms):
-        positions = first + tl.arange(0, block_atoms).to(tl.int64)
-        sources = _atom_segment_sources(start, positions, length, stride, permutation_ptr, has_permutation)
-        active = positions < length
-        if has_atom_mask:
-            weights = tl.load(mask_ptr + sources * mask_row_stride, active, other=0).to(accum_dtype)
-            if normalize:
-                values = _normalized_masked_atom_gradient(grad[None, :], weights, denominator)
-            else:
-                values = (grad[None, :] * weights[:, None]).to(accum_dtype)
-        else:
-            values = (grad[None, :] / denominator).to(accum_dtype) if normalize else grad[None, :]
-        tl.store(
-            grad_atom_ptr + sources[:, None] * atom_row_stride + channel_offsets[None, :],
-            values,
-            active[:, None] & channel_mask[None, :],
-        )
-
-
-@triton.jit
-def _atom_segment_vjp(
-    atom_ptr,
-    mask_ptr,
-    grad_out_ptr,
-    grad_atom_ptr,
-    grad_mask_ptr,
-    atoms,
-    tokens,
-    channels,
-    token,
-    batch,
-    start,
-    length,
-    stride,
-    mask_batch_repeat: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    need_grad_atom: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    permutation_ptr=None,
-    has_permutation: tl.constexpr = False,
-):
-    work: tl.constexpr = tl.float64 if mask_ptr.dtype.element_ty == tl.float64 else tl.float32
-    if normalize:
-        count = _atom_segment_count(
-            mask_ptr + (batch // mask_batch_repeat) * atoms,
-            1,
-            start,
-            length,
-            stride,
-            work,
-            block_atoms,
-            permutation_ptr,
-            has_permutation,
-        )
-        denominator = _atom_segment_denominator(count, length, denominator_offset, work, False)
-        correction = tl.full((), 0.0, work)
-        for channel_start in range(0, channels, block_channels):
-            channel_offsets = channel_start + tl.arange(0, block_channels)
-            active_channels = channel_offsets < channels
-            gradient = tl.load(
-                grad_out_ptr + (batch * tokens + token) * channels + channel_offsets, active_channels, other=0
-            ).to(work)
-            numerator, _, _ = _atom_segment_reduce(
-                atom_ptr + batch * atoms * channels,
-                mask_ptr + (batch // mask_batch_repeat) * atoms,
-                channels,
-                1,
-                start,
-                length,
-                stride,
-                channel_offsets,
-                active_channels,
-                True,
-                block_atoms,
-                block_channels,
-                permutation_ptr,
-                has_permutation,
-            )
-            correction += tl.sum(_atom_mean_count_vjp(gradient, numerator, denominator), 0)
-    for first in range(0, length, block_atoms):
-        positions = first + tl.arange(0, block_atoms).to(tl.int64)
-        sources = _atom_segment_sources(start, positions, length, stride, permutation_ptr, has_permutation)
-        active_atoms = positions < length
-        weights = tl.load(mask_ptr + (batch // mask_batch_repeat) * atoms + sources, active_atoms, other=0).to(work)
-        if normalize and need_grad_atom:
-            weights = weights / denominator
-        mask_gradient = tl.zeros((block_atoms,), work)
-        for channel_start in range(0, channels, block_channels):
-            channel_offsets = channel_start + tl.arange(0, block_channels)
-            active_channels = channel_offsets < channels
-            gradient = tl.load(
-                grad_out_ptr + (batch * tokens + token) * channels + channel_offsets, active_channels, other=0
-            ).to(work)
-            atom = tl.load(
-                atom_ptr + (batch * atoms + sources[:, None]) * channels + channel_offsets[None, :],
-                active_atoms[:, None] & active_channels[None, :],
-                other=0,
-            ).to(work)
-            signal = gradient / denominator if normalize else gradient
-            mask_gradient += tl.sum(atom * signal[None, :], 1)
-            if need_grad_atom:
-                grad_atom = gradient[None, :] * weights[:, None]
-                tl.store(
-                    grad_atom_ptr + (batch * atoms + sources[:, None]) * channels + channel_offsets[None, :],
-                    grad_atom,
-                    active_atoms[:, None] & active_channels[None, :],
-                )
-        if normalize:
-            mask_gradient += tl.where(count > 0, correction, 0.0)
-        tl.store(grad_mask_ptr + batch * atoms + sources, mask_gradient, active_atoms)
-
-
-@triton.jit
-def _reduction_program_id(axis: tl.constexpr, program_offsets):
-    program = tl.program_id(axis).to(tl.int64)
-    if program_offsets is not None:
-        program += tl.cast(program_offsets[axis], tl.int64)
-    return program
-
-
-@triton.jit
-def _atom_to_token_reduce_regular_forward(
-    atom_ptr,
-    atom_mask_ptr,
-    out_ptr,
-    atoms,
-    tokens,
-    channels,
-    atoms_per_token: tl.constexpr,
-    has_atom_mask: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    accumulate_fp32: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    program_offsets=None,
-) -> None:
-    pid = _reduction_program_id(0, program_offsets)
-    token = pid % tokens
-    batch = pid // tokens
-    _atom_segment_forward(
-        atom_ptr + batch * atoms * channels,
-        atom_mask_ptr + (batch // mask_batch_repeat) * atoms,
-        out_ptr + (batch * tokens + token) * channels,
-        channels,
-        channels,
-        1,
-        token * atoms_per_token,
-        atoms_per_token,
-        1,
-        has_atom_mask,
-        normalize,
-        denominator_offset,
-        accumulate_fp32,
-        block_channels,
-        block_atoms,
-    )
-
-
-@triton.jit
-def _atom_to_token_reduce_regular_backward(
-    grad_out_ptr,
-    atom_mask_ptr,
-    grad_atom_ptr,
-    atoms,
-    tokens,
-    channels,
-    atoms_per_token: tl.constexpr,
-    has_atom_mask: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    accumulate_fp32: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    program_offsets=None,
-    grad_batch_stride=None,
-    grad_token_stride=None,
-    grad_channel_stride: tl.constexpr = 1,
-    grad_negative: tl.constexpr = False,
-) -> None:
-    pid = _reduction_program_id(0, program_offsets)
-    token = pid % tokens
-    batch = pid // tokens
-    if grad_batch_stride is None:
-        grad_offset = (batch * tokens + token) * channels
-    else:
-        grad_offset = batch * grad_batch_stride + token * grad_token_stride
-    _atom_segment_backward(
-        grad_out_ptr + grad_offset,
-        atom_mask_ptr + (batch // mask_batch_repeat) * atoms,
-        grad_atom_ptr + batch * atoms * channels,
-        channels,
-        channels,
-        1,
-        token * atoms_per_token,
-        atoms_per_token,
-        1,
-        has_atom_mask,
-        normalize,
-        denominator_offset,
-        accumulate_fp32,
-        block_channels,
-        block_atoms,
-        grad_channel_stride=grad_channel_stride,
-        grad_negative=grad_negative,
-    )
-
-
-@triton.jit
-def _atom_to_token_reduce_regular_vjp(
-    atom_ptr,
-    atom_mask_ptr,
-    grad_out_ptr,
-    grad_atom_ptr,
-    grad_mask_ptr,
-    atoms,
-    tokens,
-    channels,
-    atoms_per_token: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    program_offsets=None,
-) -> None:
-    pid = _reduction_program_id(0, program_offsets)
-    token = pid % tokens
-    batch = pid // tokens
-    _atom_segment_vjp(
-        atom_ptr,
-        atom_mask_ptr,
-        grad_out_ptr,
-        grad_atom_ptr,
-        grad_mask_ptr,
-        atoms,
-        tokens,
-        channels,
-        token,
-        batch,
-        token * atoms_per_token,
-        atoms_per_token,
-        1,
-        mask_batch_repeat,
-        normalize,
-        denominator_offset,
-        True,
-        block_channels,
-        block_atoms,
-    )
-
-
-@triton.jit
-def _atom_to_token_sorted_lower_bound(
-    atom_to_token_ptr,
-    atoms,
-    token,
-    max_iters: tl.constexpr,
-):
-    lo = tl.full((), 0, tl.int64)
-    hi = tl.cast(atoms, tl.int64)
-    for _ in range(max_iters):
-        mid = (lo + hi) // 2
-        active = mid < atoms
-        value = tl.load(atom_to_token_ptr + mid, mask=active, other=0).to(tl.int64)
-        move_right = active & (value < token)
-        lo = tl.where(move_right, mid + 1, lo)
-        hi = tl.where(move_right, hi, mid)
-    return lo
-
-
-@triton.jit
-def _atom_to_token_reduce_mask_state(
-    atom_ptr,
-    atom_mask_ptr,
-    atom_to_token_ptr,
-    numerator_ptr,
-    raw_denominator_ptr,
-    atoms,
-    tokens,
-    channels,
-    plan_kind: tl.constexpr,
-    width: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    max_iters: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    permutation_ptr=None,
-    has_permutation: tl.constexpr = False,
-    program_offsets=None,
-) -> None:
-
-    pid = _reduction_program_id(0, program_offsets)
-    token = pid % tokens
-    batch = pid // tokens
-    if plan_kind == 0:
-        start, length, stride = token * width, width, 1
-    elif plan_kind == 1:
-        start, length, stride = token, width, tokens
-    else:
-        start = _atom_to_token_sorted_lower_bound(atom_to_token_ptr, atoms, token, max_iters)
-        end = _atom_to_token_sorted_lower_bound(atom_to_token_ptr, atoms, token + 1, max_iters)
-        length, stride = end - start, 1
-    channel_pid = feature_tile_id()
-    channel_offsets = channel_pid * block_channels + tl.arange(0, block_channels)
-    channel_mask = channel_offsets < channels
-    numerator, count, _ = _atom_segment_reduce(
-        atom_ptr + batch * atoms * channels,
-        atom_mask_ptr + (batch // mask_batch_repeat) * atoms,
-        channels,
-        1,
-        start,
-        length,
-        stride,
-        channel_offsets,
-        channel_mask,
-        True,
-        block_atoms,
-        block_channels,
-        permutation_ptr,
-        has_permutation,
-    )
-    tl.store(numerator_ptr + pid * channels + channel_offsets, numerator, channel_mask)
-    tl.store(raw_denominator_ptr + pid, count, channel_pid == 0)
-
-
-@triton.jit
-def _atom_to_token_reduce_mask_backward(
-    atom_ptr,
-    atom_to_token_ptr,
-    numerator_ptr,
-    raw_denominator_ptr,
-    grad_out_ptr,
-    grad_mask_ptr,
-    atoms,
-    tokens,
-    channels,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    plan_kind: tl.constexpr,
-    width: tl.constexpr,
-    block_channels: tl.constexpr,
-    permutation_ptr=None,
-    has_permutation: tl.constexpr = False,
-    program_offsets=None,
-) -> None:
-
-    pid = _reduction_program_id(0, program_offsets)
-    atom_index = pid % atoms
-    batch = pid // atoms
-    if plan_kind == 0:
-        token = atom_index // width
-    elif plan_kind == 1:
-        token = atom_index % tokens
-    else:
-        token = tl.load(atom_to_token_ptr + atom_index).to(tl.int64)
-
-    if has_permutation:
-        atom_index = tl.load(permutation_ptr + atom_index).to(tl.int64)
-    accum_dtype: tl.constexpr = tl.float64 if grad_mask_ptr.dtype.element_ty == tl.float64 else tl.float32
-    if normalize:
-        raw_denominator = tl.load(raw_denominator_ptr + batch * tokens + token)
-        active = raw_denominator > 0
-        denominator = _atom_segment_denominator(raw_denominator, 0, denominator_offset, accum_dtype, False)
-    atom_dot = tl.zeros((), dtype=accum_dtype)
-    if normalize:
-        denominator_correction = tl.zeros((), dtype=accum_dtype)
-
-    for channel_start in range(0, channels, block_channels):
-        channel_offsets = channel_start + tl.arange(0, block_channels)
-        channel_mask = channel_offsets < channels
-        grad = tl.load(
-            grad_out_ptr + (batch * tokens + token) * channels + channel_offsets,
-            mask=channel_mask,
-            other=0.0,
-        ).to(accum_dtype)
-        atom = tl.load(
-            atom_ptr + (batch * atoms + atom_index) * channels + channel_offsets,
-            mask=channel_mask,
-            other=0.0,
-        ).to(accum_dtype)
-        if normalize:
-            numerator = tl.load(
-                numerator_ptr + (batch * tokens + token) * channels + channel_offsets,
-                mask=channel_mask,
-                other=0.0,
-            ).to(accum_dtype)
-            denominator_correction += tl.sum(_atom_mean_count_vjp(grad, numerator, denominator), axis=0)
-        signal = grad / denominator if normalize else grad
-        atom_dot += tl.sum(atom * signal, axis=0)
-
-    if normalize:
-        atom_dot += tl.where(active, denominator_correction, 0.0)
-    tl.store(grad_mask_ptr + batch * atoms + atom_index, atom_dot)
-
-
-@triton.jit
-def _atom_group_bounds(
-    atom_to_token_ptr,
+    mapping_ptr,
+    atom_offsets_ptr,
     token_offsets_ptr,
-    atoms,
-    token,
-    max_iters: tl.constexpr,
-    token_offsets_stride: tl.constexpr,
-    has_token_offsets: tl.constexpr,
-    uniform_width: tl.constexpr,
-):
-    if uniform_width:
-        start = token * uniform_width
-        end = start + uniform_width
-    elif has_token_offsets:
-        start = tl.load(token_offsets_ptr + token * token_offsets_stride).to(tl.int64)
-        end = tl.load(token_offsets_ptr + (token + 1) * token_offsets_stride).to(tl.int64)
-    else:
-        start = _atom_to_token_sorted_lower_bound(atom_to_token_ptr, atoms, token, max_iters)
-        end = _atom_to_token_sorted_lower_bound(atom_to_token_ptr, atoms, token + 1, max_iters)
-    return start, end
-
-
-@triton.jit
-def _atom_to_token_reduce_sorted_forward(
-    atom_ptr,
-    atom_to_token_ptr,
-    atom_mask_ptr,
-    out_ptr,
-    atoms,
-    tokens,
-    channels,
-    has_atom_mask: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    accumulate_fp32: tl.constexpr,
-    max_iters: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    permutation_ptr=None,
-    has_permutation: tl.constexpr = False,
-    token_offsets_ptr=None,
-    token_offsets_stride: tl.constexpr = 1,
-    has_token_offsets: tl.constexpr = False,
-    uniform_width: tl.constexpr = 0,
-    statistics_ptr=None,
-    statistics_rows=0,
-    save_statistics: tl.constexpr = False,
-    program_offsets=None,
-) -> None:
-    pid = _reduction_program_id(0, program_offsets)
-    token = pid % tokens
-    batch = pid // tokens
-    start, end = _atom_group_bounds(
-        atom_to_token_ptr,
-        token_offsets_ptr,
-        atoms,
-        token,
-        max_iters,
-        token_offsets_stride,
-        has_token_offsets,
-        uniform_width,
-    )
-    _atom_segment_forward(
-        atom_ptr + batch * atoms * channels,
-        atom_mask_ptr + (batch // mask_batch_repeat) * atoms,
-        out_ptr + (batch * tokens + token) * channels,
-        channels,
-        channels,
-        1,
-        start,
-        end - start,
-        1,
-        has_atom_mask,
-        normalize,
-        denominator_offset,
-        accumulate_fp32,
-        block_channels,
-        block_atoms,
-        permutation_ptr,
-        has_permutation,
-        statistics_numerator_ptr=statistics_ptr + pid * channels if save_statistics else None,
-        statistics_count_ptr=statistics_ptr + statistics_rows * channels + pid if save_statistics else None,
-    )
-
-
-@triton.jit
-def _atom_to_token_reduce_sorted_backward(
-    grad_out_ptr,
-    atom_to_token_ptr,
-    atom_mask_ptr,
-    grad_atom_ptr,
-    atoms,
-    tokens,
-    channels,
-    has_atom_mask: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    accumulate_fp32: tl.constexpr,
-    max_iters: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    permutation_ptr=None,
-    has_permutation: tl.constexpr = False,
-    token_offsets_ptr=None,
-    token_offsets_stride: tl.constexpr = 1,
-    has_token_offsets: tl.constexpr = False,
-    uniform_width: tl.constexpr = 0,
-    grad_batch_stride=None,
-    grad_token_stride=None,
-    grad_channel_stride: tl.constexpr = 1,
-    grad_negative: tl.constexpr = False,
-    program_offsets=None,
-) -> None:
-    pid = _reduction_program_id(0, program_offsets)
-    token = pid % tokens
-    batch = pid // tokens
-    start, end = _atom_group_bounds(
-        atom_to_token_ptr,
-        token_offsets_ptr,
-        atoms,
-        token,
-        max_iters,
-        token_offsets_stride,
-        has_token_offsets,
-        uniform_width,
-    )
-    if grad_batch_stride is None:
-        grad_row = (batch * tokens + token) * channels
-    else:
-        grad_row = batch * grad_batch_stride + token * grad_token_stride
-    _atom_segment_backward(
-        grad_out_ptr + grad_row,
-        atom_mask_ptr + (batch // mask_batch_repeat) * atoms,
-        grad_atom_ptr + batch * atoms * channels,
-        channels,
-        channels,
-        1,
-        start,
-        end - start,
-        1,
-        has_atom_mask,
-        normalize,
-        denominator_offset,
-        accumulate_fp32,
-        block_channels,
-        block_atoms,
-        permutation_ptr,
-        has_permutation,
-        grad_channel_stride=grad_channel_stride,
-        grad_negative=grad_negative,
-    )
-
-
-@triton.jit
-def _atom_to_token_reduce_interleaved_forward(
-    atom_ptr,
-    atom_mask_ptr,
-    out_ptr,
-    atoms,
-    tokens,
-    channels,
-    atoms_per_token: tl.constexpr,
-    has_atom_mask: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    accumulate_fp32: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    program_offsets=None,
-) -> None:
-    pid = _reduction_program_id(0, program_offsets)
-    token = pid % tokens
-    batch = pid // tokens
-    _atom_segment_forward(
-        atom_ptr + batch * atoms * channels,
-        atom_mask_ptr + (batch // mask_batch_repeat) * atoms,
-        out_ptr + (batch * tokens + token) * channels,
-        channels,
-        channels,
-        1,
-        token,
-        atoms_per_token,
-        tokens,
-        has_atom_mask,
-        normalize,
-        denominator_offset,
-        accumulate_fp32,
-        block_channels,
-        block_atoms,
-    )
-
-
-@triton.jit
-def _atom_to_token_reduce_interleaved_backward(
-    grad_out_ptr,
-    atom_mask_ptr,
-    grad_atom_ptr,
-    atoms,
-    tokens,
-    channels,
-    atoms_per_token: tl.constexpr,
-    has_atom_mask: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    accumulate_fp32: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    program_offsets=None,
-) -> None:
-    pid = _reduction_program_id(0, program_offsets)
-    token = pid % tokens
-    batch = pid // tokens
-    _atom_segment_backward(
-        grad_out_ptr + (batch * tokens + token) * channels,
-        atom_mask_ptr + (batch // mask_batch_repeat) * atoms,
-        grad_atom_ptr + batch * atoms * channels,
-        channels,
-        channels,
-        1,
-        token,
-        atoms_per_token,
-        tokens,
-        has_atom_mask,
-        normalize,
-        denominator_offset,
-        accumulate_fp32,
-        block_channels,
-        block_atoms,
-    )
-
-
-@triton.jit
-def _batched_segment_offsets(
-    token_offsets_ptr,
-    batch,
-    token,
-    atoms,
-    tokens,
-    mapping_batch_repeat: tl.constexpr,
-):
-    mapping_batch = batch // mapping_batch_repeat
-    offset = mapping_batch * (tokens + 1) + token
-    start = tl.load(token_offsets_ptr + offset)
-    end = tl.load(token_offsets_ptr + offset + 1)
-    return mapping_batch * atoms, start, end - start
-
-
-@triton.jit
-def _atom_to_token_reduce_batched_forward(
-    atom_ptr,
-    atom_mask_ptr,
-    token_offsets_ptr,
-    permutation_ptr,
-    out_ptr,
-    atoms: tl.constexpr,
-    tokens: tl.constexpr,
-    channels: tl.constexpr,
-    mapping_batch_repeat: tl.constexpr,
-    has_atom_mask: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    statistics_ptr=None,
-    statistics_count_offset=0,
-    save_statistics: tl.constexpr = False,
-    save_numerator: tl.constexpr = False,
-    partial=None,
-    partial_count=None,
-    count_words: tl.constexpr = 0,
-    partitions: tl.constexpr = 1,
-    uniform_width: tl.constexpr = 0,
-    program_offsets=None,
-) -> None:
-    program = _reduction_program_id(0, program_offsets)
-    segment = program // partitions
-    token = segment % tokens
-    batch = segment // tokens
-    if uniform_width:
-        start = token * uniform_width
-        scan_count = uniform_width
-        permutation = None
-    else:
-        mapping_start, start, scan_count = _batched_segment_offsets(
-            token_offsets_ptr, batch, token, atoms, tokens, mapping_batch_repeat
-        )
-        permutation = permutation_ptr + mapping_start
-    if partitions > 1:
-        partition = program % partitions
-        partition_length = tl.cdiv(scan_count, partitions)
-        begin = partition * partition_length
-        length = tl.maximum(0, tl.minimum(scan_count - begin, partition_length))
-        tile = feature_tile_id()
-        columns = tile * block_channels + tl.arange(0, block_channels)
-        keep_count: tl.constexpr = save_statistics or (normalize and has_atom_mask)
-        operands = (
-            atom_ptr + batch * atoms * channels,
-            atom_mask_ptr + (batch // mask_batch_repeat) * atoms,
-            channels,
-            1,
-            start + begin,
-            length,
-            1,
-            columns,
-            columns < channels,
-        )
-        numerator, count, count_high = _atom_segment_reduce_for_tile(
-            operands,
-            permutation if uniform_width == 0 else token_offsets_ptr,
-            keep_count and (channels <= block_channels or tile == 0),
-            has_atom_mask,
-            block_atoms,
-            block_channels,
-            uniform_width == 0,
-            count_words,
-        )
-        partial_width = channels + (1 if keep_count and not count_words else 0)
-        base = segment * partial_width * partitions + partition
-        tl.store(partial + base + columns * partitions, numerator, columns < channels)
-        if keep_count and tile == 0:
-            _store_atom_partial_count(
-                partial,
-                partial_count,
-                base,
-                segment,
-                partition,
-                channels,
-                count,
-                count_high,
-                partitions,
-                count_words,
-                True,
-            )
-    else:
-        _atom_segment_forward(
-            atom_ptr + batch * atoms * channels,
-            atom_mask_ptr + (batch // mask_batch_repeat) * atoms,
-            out_ptr + (batch * tokens + token) * channels,
-            channels,
-            channels,
-            1,
-            start,
-            scan_count,
-            1,
-            has_atom_mask,
-            normalize,
-            denominator_offset,
-            True,
-            block_channels,
-            block_atoms,
-            permutation,
-            uniform_width == 0,
-            statistics_numerator_ptr=statistics_ptr + segment * channels if save_numerator else None,
-            statistics_count_ptr=statistics_ptr + statistics_count_offset + segment if save_statistics else None,
-        )
-
-
-@triton.jit
-def _atom_to_token_reduce_batched_finish(
-    partial,
-    partial_count,
-    token_offsets,
-    output,
-    statistics,
-    statistics_count_offset,
-    tokens: tl.constexpr,
-    channels: tl.constexpr,
-    mapping_batch_repeat: tl.constexpr,
-    partitions: tl.constexpr,
-    block_parts: tl.constexpr,
-    block_channels: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    save_statistics: tl.constexpr,
-    save_numerator: tl.constexpr,
-    use_length: tl.constexpr,
-    count_words: tl.constexpr = 0,
-    uniform_width: tl.constexpr = 0,
-):
-    segment = tl.program_id(0).to(tl.int64)
-    tile = feature_tile_id()
-    columns = tile * block_channels + tl.arange(0, block_channels)
-    lanes = tl.arange(0, block_parts)
-    keep_count: tl.constexpr = save_statistics or (normalize and not use_length)
-    partial_width = channels + (1 if keep_count and not count_words else 0)
-    base = segment * partial_width * partitions
-    values = tl.load(
-        partial + base + columns[:, None] * partitions + lanes[None, :],
-        (columns < channels)[:, None] & (lanes < partitions)[None, :],
-        0,
-    )
-    dtype: tl.constexpr = partial.dtype.element_ty
-    numerator = tl.sum(values, 1)
-    if keep_count:
-        count = _merge_atom_partial_count(
-            partial, partial_count, base, segment, lanes, channels, partitions, count_words, dtype
-        )
-    else:
-        count = tl.full((), 0, dtype)
-    if save_numerator:
-        tl.store(statistics + segment * channels + columns, numerator, columns < channels)
-    if save_statistics:
-        tl.store(statistics + statistics_count_offset + segment, count, mask=tile == 0)
-    if normalize:
-        if uniform_width:
-            length = tl.cast(uniform_width, tl.int64)
-        else:
-            token = segment % tokens
-            mapping_batch = segment // tokens // mapping_batch_repeat
-            index = mapping_batch * (tokens + 1) + token
-            length = tl.load(token_offsets + index + 1) - tl.load(token_offsets + index)
-        denominator = _atom_segment_denominator(count, length, denominator_offset, tl.float32, use_length)
-        numerator = numerator / denominator
-    tl.store(output + segment * channels + columns, numerator, columns < channels)
-
-
-@triton.jit
-def _token_grad_address(row, channels, grad_prefix: tl.constexpr, grad_row_strides: tl.constexpr):
-    if len(grad_prefix):
-        return row_offset(row, grad_prefix, grad_row_strides)
-    else:
-        return row * channels
-
-
-@triton.jit
-def _atom_to_token_reduce_batched_backward(
-    grad_out,
-    mask,
-    mapping,
-    token_offsets,
-    statistics,
-    grad_atom,
-    atom_count,
-    statistics_count_offset,
-    atoms: tl.constexpr,
-    tokens: tl.constexpr,
-    channels: tl.constexpr,
-    mapping_batch_repeat: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    has_atom_mask: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    grad_prefix: tl.constexpr = (),
-    grad_row_strides: tl.constexpr = (),
-    grad_channel_stride: tl.constexpr = 1,
-    grad_negative: tl.constexpr = False,
-):
-    work: tl.constexpr = tl.float64 if has_atom_mask and mask.dtype.element_ty == tl.float64 else tl.float32
-    worker = tl.program_id(0).to(tl.int64)
-    feature = feature_tile_id() * block_channels + tl.arange(0, block_channels)
-    channel_mask = feature < channels
-    for start in range(worker * block_atoms, atom_count, tl.num_programs(0).to(tl.int64) * block_atoms):
-        row = start + tl.arange(0, block_atoms)
-        active = row < atom_count
-        batch = row // atoms
-        mapping_batch = batch // mapping_batch_repeat
-        token = tl.load(mapping + mapping_batch * atoms + row % atoms, active, 0).to(tl.int64)
-        token = tl.maximum(0, tl.minimum(token, tokens - 1))
-        source = batch * tokens + token
-        grad_base = _token_grad_address(source, channels, grad_prefix, grad_row_strides)
-        gradient = tl.load(
-            grad_out + grad_base[:, None] + feature[None, :] * grad_channel_stride,
-            active[:, None] & channel_mask[None, :],
-            0,
-        )
-        if grad_negative:
-            gradient = negate_float_bits(gradient)
-        gradient = gradient.to(work)
-        if has_atom_mask:
-            weight = tl.load(mask + batch // mask_batch_repeat * atoms + row % atoms, active, 0).to(work)
-            if normalize:
-                count = tl.load(statistics + statistics_count_offset + source, active, 0)
-                denominator = _atom_segment_denominator(count, 0, denominator_offset, tl.float32, False)
-                gradient = _normalized_masked_atom_gradient(gradient, weight, denominator)
-            else:
-                gradient *= weight[:, None]
-        elif normalize:
-            index = mapping_batch * (tokens + 1) + token
-            length = tl.load(token_offsets + index + 1, active, 0) - tl.load(token_offsets + index, active, 0)
-            denominator = _atom_segment_denominator(length.to(tl.float32), length, denominator_offset, tl.float32, True)
-            gradient = gradient / denominator[:, None]
-        tl.store(
-            grad_atom + row[:, None] * channels + feature[None, :], gradient, active[:, None] & channel_mask[None, :]
-        )
-
-
-@triton.jit
-def _atom_to_token_reduce_batched_mask_correction(
-    numerator,
-    counts,
-    grad_out,
-    state,
-    normalization,
-    channels: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    block_channels: tl.constexpr,
-    program_offsets=None,
-    grad_prefix: tl.constexpr = (),
-    grad_row_strides: tl.constexpr = (),
-    grad_channel_stride: tl.constexpr = 1,
-    grad_negative: tl.constexpr = False,
-):
-    work: tl.constexpr = counts.dtype.element_ty
-    segment = _reduction_program_id(0, program_offsets)
-    base = segment * channels
-    grad_base = _token_grad_address(segment, channels, grad_prefix, grad_row_strides)
-    count = tl.load(counts + segment)
-    denominator = _atom_segment_denominator(count, 0, denominator_offset, work, False)
-    correction = tl.full((), 0, work)
-    for start in range(0, channels, block_channels):
-        columns = start + tl.arange(0, block_channels)
-        value = tl.load(numerator + base + columns, columns < channels, 0)
-        gradient = tl.load(grad_out + grad_base + columns * grad_channel_stride, columns < channels, 0)
-        if grad_negative:
-            gradient = negate_float_bits(gradient)
-        correction += tl.sum(_atom_mean_count_vjp(gradient.to(work), value, denominator), 0)
-    tl.store(normalization + segment, denominator)
-    tl.store(state + segment, tl.where(count > 0, correction, 0.0))
-
-
-@triton.jit
-def _atom_token_mask_gradient(
-    atom_ptr,
-    state_ptr,
-    normalization_ptr,
-    grad_out_ptr,
-    atom_row,
-    token_row,
-    active_atoms,
-    channels,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    accum_dtype: tl.constexpr,
-    precomputed_correction: tl.constexpr,
-    grad_atom_ptr=None,
-    weights_ptr=None,
-    weight_row=None,
-    grad_base=None,
-    grad_stride: tl.constexpr = 1,
-    grad_negative: tl.constexpr = False,
-):
-    if normalize:
-        saved = tl.load(normalization_ptr + token_row, mask=active_atoms, other=0)
-        if precomputed_correction:
-            denominator = saved
-            correction = tl.load(state_ptr + token_row, mask=active_atoms, other=0)
-        else:
-            active = saved > 0
-            denominator = _atom_segment_denominator(saved, 0, denominator_offset, accum_dtype, False)
-            denominator_correction = tl.zeros((block_atoms,), dtype=accum_dtype)
-    if grad_atom_ptr is not None:
-        weight = tl.load(weights_ptr + weight_row, active_atoms, 0.0).to(accum_dtype)
-    atom_dot = tl.zeros((block_atoms,), dtype=accum_dtype)
-    if grad_base is None:
-        grad_base = token_row * channels
-    for channel_start in range(0, channels, block_channels):
-        channel_offsets = channel_start + tl.arange(0, block_channels)
-        channel_mask = channel_offsets < channels
-        grad = tl.load(
-            grad_out_ptr + grad_base[:, None] + channel_offsets[None, :] * grad_stride,
-            mask=active_atoms[:, None] & channel_mask[None, :],
-            other=0.0,
-        )
-        if grad_negative:
-            grad = negate_float_bits(grad)
-        grad = grad.to(accum_dtype)
-        if grad_atom_ptr is not None:
-            if normalize:
-                grad_atom = _normalized_masked_atom_gradient(grad, weight, denominator)
-            else:
-                grad_atom = grad * weight[:, None]
-            tl.store(
-                grad_atom_ptr + atom_row[:, None] * channels + channel_offsets[None, :],
-                grad_atom,
-                active_atoms[:, None] & channel_mask[None, :],
-            )
-        atom = tl.load(
-            atom_ptr + atom_row[:, None] * channels + channel_offsets[None, :],
-            mask=active_atoms[:, None] & channel_mask[None, :],
-            other=0.0,
-        ).to(accum_dtype)
-        if normalize and not precomputed_correction:
-            numerator = tl.load(
-                state_ptr + token_row[:, None] * channels + channel_offsets[None, :],
-                mask=active_atoms[:, None] & channel_mask[None, :],
-                other=0.0,
-            ).to(accum_dtype)
-            terms = _atom_mean_count_vjp(grad, numerator, denominator[:, None])
-            denominator_correction += tl.sum(terms, axis=1)
-        signal = grad / denominator[:, None] if normalize else grad
-        atom_dot += tl.sum(atom * signal, axis=1)
-    if normalize:
-        gradient = atom_dot + (correction if precomputed_correction else tl.where(active, denominator_correction, 0.0))
-    else:
-        gradient = atom_dot
-    return gradient
-
-
-@triton.jit
-def _atom_to_token_reduce_batched_mask_backward(
-    atom_ptr,
-    atom_to_token_ptr,
-    state_ptr,
-    normalization_ptr,
-    grad_out_ptr,
-    grad_mask_ptr,
-    atoms: tl.constexpr,
-    tokens: tl.constexpr,
-    channels: tl.constexpr,
-    mapping_batch_repeat: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_atoms: tl.constexpr,
-    total_atoms,
-    program_offsets=None,
-    grad_prefix: tl.constexpr = (),
-    grad_row_strides: tl.constexpr = (),
-    grad_channel_stride: tl.constexpr = 1,
-    grad_negative: tl.constexpr = False,
-) -> None:
-    pid = _reduction_program_id(0, program_offsets) * block_atoms + tl.arange(0, block_atoms).to(tl.int64)
-    atom_mask = pid < total_atoms
-    atom_index = pid % atoms
-    batch = pid // atoms
-    mapping_batch = batch // mapping_batch_repeat
-    source_token = tl.load(atom_to_token_ptr + mapping_batch * atoms + atom_index, mask=atom_mask, other=0).to(tl.int64)
-    token = tl.maximum(tl.minimum(source_token, tokens - 1), 0)
-    row = batch * tokens + token
-    grad_base = _token_grad_address(row, channels, grad_prefix, grad_row_strides)
-    gradient = _atom_token_mask_gradient(
-        atom_ptr,
-        state_ptr,
-        normalization_ptr,
-        grad_out_ptr,
-        pid,
-        row,
-        atom_mask,
-        channels,
-        normalize,
-        denominator_offset,
-        block_channels,
-        block_atoms,
-        tl.float64 if grad_mask_ptr.dtype.element_ty == tl.float64 else tl.float32,
-        precomputed_correction=True,
-        grad_base=grad_base,
-        grad_stride=grad_channel_stride,
-        grad_negative=grad_negative,
-    )
-    tl.store(grad_mask_ptr + pid, gradient.to(grad_mask_ptr.dtype.element_ty), mask=atom_mask)
-
-
-@triton.jit
-def _atom_to_token_reduce_sorted_vjp(
-    atom_ptr,
-    atom_mask_ptr,
-    atom_to_token_ptr,
-    permutation_ptr,
-    grad_out_ptr,
+    counts_ptr,
+    numerators_ptr,
     grad_atom_ptr,
     grad_mask_ptr,
+    total_rows,
     atoms,
     tokens,
-    channels: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    normalize: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    need_grad_atom: tl.constexpr,
-    has_permutation: tl.constexpr,
-    max_iters: tl.constexpr,
-    block_atoms: tl.constexpr,
-    block_channels: tl.constexpr,
-    token_offsets_ptr=None,
-    token_offsets_stride: tl.constexpr = 1,
-    has_token_offsets: tl.constexpr = False,
-    uniform_width: tl.constexpr = 0,
-    program_offsets=None,
-) -> None:
-    pid = _reduction_program_id(0, program_offsets)
-    token = pid % tokens
-    batch = pid // tokens
-    start, end = _atom_group_bounds(
-        atom_to_token_ptr,
-        token_offsets_ptr,
-        atoms,
-        token,
-        max_iters,
-        token_offsets_stride,
-        has_token_offsets,
-        uniform_width,
-    )
-    _atom_segment_vjp(
-        atom_ptr,
-        atom_mask_ptr,
-        grad_out_ptr,
-        grad_atom_ptr,
-        grad_mask_ptr,
-        atoms,
-        tokens,
-        channels,
-        token,
-        batch,
-        start,
-        end - start,
-        1,
-        mask_batch_repeat,
-        normalize,
-        denominator_offset,
-        need_grad_atom,
-        block_channels,
-        block_atoms,
-        permutation_ptr,
-        has_permutation,
-    )
-
-
-@triton.jit
-def _atom_to_token_reduce_sorted_sum_vjp(
-    atom_ptr,
-    atom_mask_ptr,
-    atom_to_token_ptr,
-    inverse_permutation_ptr,
-    grad_out_ptr,
-    grad_atom_ptr,
-    grad_mask_ptr,
-    atoms,
-    tokens,
-    channels: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    need_grad_atom: tl.constexpr,
-    has_inverse_permutation: tl.constexpr,
-    block_atoms: tl.constexpr,
-    block_channels: tl.constexpr,
-    atom_tiles: tl.constexpr,
-    program_offsets=None,
-) -> None:
-    pid = _reduction_program_id(0, program_offsets)
-    batch = pid // atom_tiles
-    atom_tile = pid % atom_tiles
-    atom_offsets = atom_tile * block_atoms + tl.arange(0, block_atoms)
-    active_atoms = atom_offsets < atoms
-    if has_inverse_permutation:
-        positions = tl.load(inverse_permutation_ptr + atom_offsets, mask=active_atoms, other=0).to(tl.int64)
-    else:
-        positions = atom_offsets
-    positions = tl.minimum(tl.maximum(positions, 0), atoms - 1)
-    token = tl.load(atom_to_token_ptr + positions, mask=active_atoms, other=0).to(tl.int64)
-    token = tl.minimum(tl.maximum(token, 0), tokens - 1)
-    work: tl.constexpr = tl.float64 if atom_mask_ptr.dtype.element_ty == tl.float64 else tl.float32
-    weights = tl.load(
-        atom_mask_ptr + (batch // mask_batch_repeat) * atoms + atom_offsets,
-        mask=active_atoms,
-        other=0.0,
-    ).to(work)
-    mask_gradient = tl.zeros((block_atoms,), work)
-    for channel_start in range(0, channels, block_channels):
-        channel_offsets = channel_start + tl.arange(0, block_channels)
-        active = active_atoms[:, None] & (channel_offsets[None, :] < channels)
-        gradient = tl.load(
-            grad_out_ptr + (batch * tokens + token[:, None]) * channels + channel_offsets[None, :],
-            mask=active,
-            other=0.0,
-        ).to(work)
-        atom = tl.load(
-            atom_ptr + (batch * atoms + atom_offsets[:, None]) * channels + channel_offsets[None, :],
-            mask=active,
-            other=0.0,
-        ).to(work)
-        mask_gradient += tl.sum(atom * gradient, axis=1)
-        if need_grad_atom:
-            tl.store(
-                grad_atom_ptr + (batch * atoms + atom_offsets[:, None]) * channels + channel_offsets[None, :],
-                gradient * weights[:, None],
-                mask=active,
-            )
-    tl.store(grad_mask_ptr + batch * atoms + atom_offsets, mask_gradient, mask=active_atoms)
-
-
-@triton.jit(do_not_specialize=("atoms", "mapping_stride", "first_atom"))
-def _nested_token_to_atom_indices(
-    mapping,
-    token_offsets,
-    atom_offsets,
-    indices,
-    atoms,
-    mapping_stride,
-    batch: tl.constexpr,
-    steps: tl.constexpr,
-    block: tl.constexpr,
+    channels,
+    batch_samples,
+    BLOCK_A: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    DOUBLE: tl.constexpr = False,
+    NESTED: tl.constexpr = False,
+    REGULAR_WIDTH: tl.constexpr = 0,
+    HAS_MASK: tl.constexpr = False,
+    NORMALIZE: tl.constexpr = False,
+    DENOMINATOR_OFFSET: tl.constexpr = 0.0,
+    NEED_ATOM: tl.constexpr = True,
+    NEED_MASK: tl.constexpr = False,
+    SAMPLES: tl.constexpr = 1,
+    MASK_SAMPLES: tl.constexpr = 1,
+    STEPS: tl.constexpr = 1,
+    MAP_BATCH_REPEAT: tl.constexpr = 1,
+    MAP_PREFIX: tl.constexpr = (),
+    MAP_PREFIX_STRIDES: tl.constexpr = (),
+    MAP_RECT_POINTS: tl.constexpr = 0,
+    MAP_BATCH_STRIDE: tl.constexpr = 0,
+    MAP_ATOM_STRIDE: tl.constexpr = 1,
+    ATOM_PREFIX: tl.constexpr = (),
+    ATOM_PREFIX_STRIDES: tl.constexpr = (),
+    ATOM_RECT_POINTS: tl.constexpr = 0,
+    ATOM_BATCH_STRIDE: tl.constexpr = 0,
+    ATOM_ROW_STRIDE: tl.constexpr = 1,
+    ATOM_SAMPLE_STRIDE: tl.constexpr = 0,
+    ATOM_COL_STRIDE: tl.constexpr = 1,
+    MASK_PREFIX: tl.constexpr = (),
+    MASK_PREFIX_STRIDES: tl.constexpr = (),
+    MASK_RECT_POINTS: tl.constexpr = 0,
+    MASK_BATCH_STRIDE: tl.constexpr = 0,
+    MASK_ATOM_STRIDE: tl.constexpr = 1,
+    MASK_SAMPLE_STRIDE: tl.constexpr = 0,
+    UP_PREFIX: tl.constexpr = (),
+    UP_PREFIX_STRIDES: tl.constexpr = (),
+    UP_ROW_STRIDE: tl.constexpr = 1,
+    UP_SAMPLE_STRIDE: tl.constexpr = 0,
+    UP_COL_STRIDE: tl.constexpr = 1,
+    NEG_UPSTREAM: tl.constexpr = False,
+    NEG_ATOM: tl.constexpr = False,
+    NEG_MASK: tl.constexpr = False,
+    NEG_MAP: tl.constexpr = False,
     program_start=None,
-):
-    atom = paged_program_id(program_start) * block + tl.arange(0, block)
-    active = atom < atoms
-    low = tl.full((block,), 0, tl.int64)
-    high = tl.full((block,), batch, tl.int64)
-    # Use upper bounds so repeated offsets skip empty segments.
-    for _ in tl.static_range(steps):
-        middle = low + (high - low) // 2
-        boundary = tl.load(atom_offsets + middle + 1, active & (middle < batch), 0)
-        above = active & (middle < batch) & (atom >= boundary)
-        low = tl.where(above, middle + 1, low)
-        high = tl.where(above, high, middle)
-    start = tl.load(token_offsets + low, active, 0)
-    limit = tl.load(token_offsets + low + 1, active, 0) - start - 1
-    value = tl.load(mapping + atom * mapping_stride, active, 0)
-    tl.store(indices + atom, start + tl.minimum(tl.maximum(value, 0), limit), active)
+) -> None:
+    row_tile = paged_program_id(program_start)
+    channels_i64 = tl.cast(channels, tl.int64)
+    work: tl.constexpr = tl.float64 if DOUBLE else tl.float32
 
-
-@triton.jit
-def _decode_graph_offset_page(values, lane, block: tl.constexpr):
-    packed = tl.full((block,), 0, tl.uint64)
-    for index in tl.static_range(block):
-        packed = tl.where(lane == index, tl.cast(values[index], tl.uint64), packed)
-    half: tl.constexpr = block // 2
-    low_bits = tl.where(lane < half, tl.cast(values[block], tl.uint64), tl.cast(values[block + 1], tl.uint64))
-    low_bit = (low_bits >> ((lane % half) + 1)) & 1
-    return ((packed & ((1 << 63) - 2)) | low_bit).to(tl.int64)
-
-
-@triton.jit(
-    do_not_specialize=("token_values", "atom_values", "length", "start"),
-    do_not_specialize_on_alignment=("token_values", "atom_values", "length", "start"),
-)
-def _graph_nested_offset_page(output, token_values, atom_values, length, start, block: tl.constexpr):
-    lane = tl.arange(0, block)
-    tokens = _decode_graph_offset_page(token_values, lane, block)
-    atoms = _decode_graph_offset_page(atom_values, lane, block)
-    offset = tl.cast(start, tl.int64) + lane
-    tl.store(output + offset, tokens, offset < length)
-    tl.store(output + tl.cast(length, tl.int64) + offset, atoms, offset < length)
-
-
-@triton.jit
-def _atom_mean_mask_fragment_from_forward(
-    atom_ptr,
-    atom_mask_ptr,
-    grad_out_ptr,
-    grad_atom_ptr,
-    grad_mask_ptr,
-    permutation_ptr,
-    numerator_ptr,
-    count_ptr,
-    start,
-    length,
-    fragment,
-    channels,
-    atom_stride,
-    mask_stride,
-    dm_stride,
-    denominator_offset: tl.constexpr,
-    block_channels: tl.constexpr,
-    has_permutation: tl.constexpr,
-    need_grad_atom: tl.constexpr,
-    grad_stride: tl.constexpr,
-    grad_negative: tl.constexpr,
-):
-    work: tl.constexpr = tl.float64 if grad_mask_ptr.dtype.element_ty == tl.float64 else tl.float32
-    if fragment * 16 < length:
-        count = tl.load(count_ptr)
-        denom = _atom_segment_denominator(count, length, denominator_offset, work, False)
-        correction = tl.full((), 0.0, work)
-        for first_c in range(0, channels, block_channels):
-            c = first_c + tl.arange(0, block_channels)
-            numerator = tl.load(numerator_ptr + c, c < channels, 0.0).to(work)
-            upstream = tl.load(grad_out_ptr + c * grad_stride, c < channels, 0.0)
-            if grad_negative:
-                upstream = negate_float_bits(upstream)
-            upstream = upstream.to(work)
-            correction += tl.sum(_atom_mean_count_vjp(upstream, numerator, denom), 0)
-        correction = tl.where(count > 0, correction, 0.0)
-        for first_a in range(fragment * 16, length, 8 * 16):
-            pos = first_a + tl.arange(0, 16).to(tl.int64)
-            live = pos < length
-            sources = _atom_segment_sources(start, pos, length, 1, permutation_ptr, has_permutation)
-            if need_grad_atom:
-                weight = tl.load(atom_mask_ptr + sources * mask_stride, live, 0.0).to(work)
-            atom_dot = tl.full((16,), 0.0, work)
-            for first_c in range(0, channels, block_channels):
-                c = first_c + tl.arange(0, block_channels)
-                lanes = live[:, None] & (c[None, :] < channels)
-                upstream = tl.load(grad_out_ptr + c * grad_stride, c < channels, 0.0)
-                if grad_negative:
-                    upstream = negate_float_bits(upstream)
-                upstream = upstream.to(work)
-                offsets = sources[:, None] * atom_stride + c[None, :]
-                values = tl.load(atom_ptr + offsets, lanes, 0.0).to(work)
-                atom_dot += tl.sum(values * (upstream / denom)[None, :], 1)
-                if need_grad_atom:
-                    atom_grad = _normalized_masked_atom_gradient(upstream[None, :], weight, denom)
-                    tl.store(grad_atom_ptr + offsets, atom_grad, lanes)
-            result = atom_dot + correction
-            tl.store(grad_mask_ptr + sources * dm_stride, result, live)
-
-
-@triton.jit
-def _atom_to_token_mean_dense_saved_fragment_vjp(
-    atom_ptr,
-    atom_mask_ptr,
-    grad_out_ptr,
-    offsets,
-    permutation_ptr,
-    grad_atom_ptr,
-    grad_mask_ptr,
-    sample_rows,
-    statistics_ptr,
-    sorted_mapping_ptr,
-    atoms: tl.constexpr,
-    tokens: tl.constexpr,
-    channels: tl.constexpr,
-    mapping_batch_repeat: tl.constexpr,
-    mask_batch_repeat: tl.constexpr,
-    uniform_width: tl.constexpr,
-    denominator_offset: tl.constexpr,
-    block_channels: tl.constexpr,
-    has_permutation: tl.constexpr,
-    need_grad_atom: tl.constexpr,
-    has_offsets: tl.constexpr,
-    offset_stride: tl.constexpr,
-    max_iters: tl.constexpr,
-    grad_prefix: tl.constexpr = (),
-    grad_row_strides: tl.constexpr = (),
-    grad_channel_stride: tl.constexpr = 1,
-    grad_negative: tl.constexpr = False,
-):
-    for job in range(
-        tl.program_id(0).to(tl.int64), tl.cast(sample_rows, tl.int64) * 8, tl.num_programs(0).to(tl.int64)
-    ):
-        segment = job // 8
-        fragment = job % 8
-        batch = segment // tokens
-        token = segment % tokens
-        grad_base = _token_grad_address(segment, channels, grad_prefix, grad_row_strides)
-        mapping = batch // mapping_batch_repeat
-        if uniform_width:
-            first = token * uniform_width
-            length = uniform_width
-            source = None
+    if not NEED_MASK:
+        c_tile = feature_tile_id()
+        if c_tile * BLOCK_C >= channels_i64:
+            return
+        row = row_tile * BLOCK_A + tl.arange(0, BLOCK_A).to(tl.int64)
+        row_mask = row < total_rows
+        c_offs = c_tile * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        c_mask = c_offs < channels_i64
+        if NESTED:
+            base_row = row // SAMPLES
+            sample_idx = row % SAMPLES
         else:
-            if has_offsets:
-                base = (mapping * (tokens + 1) + token) * offset_stride
-                first = tl.load(offsets + base).to(tl.int64)
-                end = tl.load(offsets + base + offset_stride).to(tl.int64)
-            else:
-                first, end = _atom_group_bounds(sorted_mapping_ptr, None, atoms, token, max_iters, 1, False, 0)
-            length = end - first
-            if has_permutation:
-                source = permutation_ptr + mapping * atoms
-            else:
-                source = None
-        if need_grad_atom:
-            output_atom = grad_atom_ptr + batch * atoms * channels
-        else:
-            output_atom = None
-        _atom_mean_mask_fragment_from_forward(
-            atom_ptr + batch * atoms * channels,
-            atom_mask_ptr + (batch // mask_batch_repeat) * atoms,
-            grad_out_ptr + grad_base,
-            output_atom,
-            grad_mask_ptr + batch * atoms,
-            source,
-            statistics_ptr + segment * channels,
-            statistics_ptr + tl.cast(sample_rows, tl.int64) * channels + segment,
-            first,
-            length,
-            fragment,
-            channels,
-            channels,
-            1,
-            1,
-            denominator_offset,
-            block_channels,
-            has_permutation,
-            need_grad_atom,
-            grad_channel_stride,
-            grad_negative,
+            base_row = row
+            sample_idx = tl.full(row.shape, 0, tl.int64)
+
+        token_segment, grad_atom_row, _, mask_off, up_row_off = _resolve_backward_rows(
+            base_row,
+            row_mask,
+            sample_idx,
+            atoms,
+            tokens,
+            batch_samples,
+            mapping_ptr,
+            atom_offsets_ptr,
+            token_offsets_ptr,
+            NESTED,
+            REGULAR_WIDTH,
+            SAMPLES,
+            MASK_SAMPLES,
+            STEPS,
+            MAP_BATCH_REPEAT,
+            MAP_PREFIX,
+            MAP_PREFIX_STRIDES,
+            MAP_RECT_POINTS,
+            MAP_BATCH_STRIDE,
+            MAP_ATOM_STRIDE,
+            ATOM_PREFIX,
+            ATOM_PREFIX_STRIDES,
+            ATOM_RECT_POINTS,
+            ATOM_BATCH_STRIDE,
+            ATOM_ROW_STRIDE,
+            ATOM_SAMPLE_STRIDE,
+            MASK_PREFIX,
+            MASK_PREFIX_STRIDES,
+            MASK_RECT_POINTS,
+            MASK_BATCH_STRIDE,
+            MASK_ATOM_STRIDE,
+            MASK_SAMPLE_STRIDE,
+            UP_PREFIX,
+            UP_PREFIX_STRIDES,
+            UP_ROW_STRIDE,
+            UP_SAMPLE_STRIDE,
+            NEG_MAP,
+            HAS_MASK,
         )
+        active = row_mask[:, None] & c_mask[None, :]
+        up = _load_maybe_neg(
+            upstream_ptr + up_row_off[:, None] + c_offs[None, :] * UP_COL_STRIDE, active, NEG_UPSTREAM
+        ).to(work)
+        if NORMALIZE:
+            cnt = tl.load(counts_ptr + token_segment, row_mask, 0).to(work)
+            denom = tl.where(cnt > 0, cnt + tl.full((), DENOMINATOR_OFFSET, work), 1.0)
+        if HAS_MASK:
+            raw_w = _load_maybe_neg(mask_ptr + mask_off, row_mask, NEG_MASK)
+            w = raw_w.to(work)
+            scale = (w / denom) if NORMALIZE else w
+            ga = tl.where(raw_w[:, None] != 0, up * scale[:, None], 0.0)
+        elif NORMALIZE:
+            ga = up / denom[:, None]
+        else:
+            ga = up
+        tl.store(
+            grad_atom_ptr + grad_atom_row[:, None] * channels_i64 + c_offs[None, :],
+            _storage_cast(ga, grad_atom_ptr.dtype.element_ty),
+            active,
+        )
+    else:
+        m_row = row_tile * BLOCK_A + tl.arange(0, BLOCK_A).to(tl.int64)
+        m_active = m_row < total_rows
+        if NESTED:
+            base_row = m_row // MASK_SAMPLES
+            group = m_row % MASK_SAMPLES
+        else:
+            base_row = m_row
+            group = tl.full(m_row.shape, 0, tl.int64)
+
+        dm_total = tl.zeros((BLOCK_A,), dtype=work)
+        replicas: tl.constexpr = SAMPLES // MASK_SAMPLES
+        for s_off in tl.static_range(replicas):
+            sample_idx = group + s_off * MASK_SAMPLES
+            token_segment, grad_atom_row, atom_row_off, mask_off, up_row_off = _resolve_backward_rows(
+                base_row,
+                m_active,
+                sample_idx,
+                atoms,
+                tokens,
+                batch_samples,
+                mapping_ptr,
+                atom_offsets_ptr,
+                token_offsets_ptr,
+                NESTED,
+                REGULAR_WIDTH,
+                SAMPLES,
+                MASK_SAMPLES,
+                STEPS,
+                MAP_BATCH_REPEAT,
+                MAP_PREFIX,
+                MAP_PREFIX_STRIDES,
+                MAP_RECT_POINTS,
+                MAP_BATCH_STRIDE,
+                MAP_ATOM_STRIDE,
+                ATOM_PREFIX,
+                ATOM_PREFIX_STRIDES,
+                ATOM_RECT_POINTS,
+                ATOM_BATCH_STRIDE,
+                ATOM_ROW_STRIDE,
+                ATOM_SAMPLE_STRIDE,
+                MASK_PREFIX,
+                MASK_PREFIX_STRIDES,
+                MASK_RECT_POINTS,
+                MASK_BATCH_STRIDE,
+                MASK_ATOM_STRIDE,
+                MASK_SAMPLE_STRIDE,
+                UP_PREFIX,
+                UP_PREFIX_STRIDES,
+                UP_ROW_STRIDE,
+                UP_SAMPLE_STRIDE,
+                NEG_MAP,
+                True,
+            )
+            if NORMALIZE:
+                cnt = tl.load(counts_ptr + token_segment, m_active, 0).to(work)
+                pos_cnt = cnt > 0
+                denom = tl.where(pos_cnt, cnt + tl.full((), DENOMINATOR_OFFSET, work), 1.0)
+                corr = tl.zeros((BLOCK_A,), dtype=work)
+            if NEED_ATOM:
+                raw_w = _load_maybe_neg(mask_ptr + mask_off, m_active, NEG_MASK)
+                w = raw_w.to(work)
+
+            atom_dot = tl.zeros((BLOCK_A,), dtype=work)
+            for c_start in range(0, channels_i64, BLOCK_C):
+                c_offs = c_start + tl.arange(0, BLOCK_C).to(tl.int64)
+                c_mask = c_offs < channels_i64
+                active = m_active[:, None] & c_mask[None, :]
+                up = _load_maybe_neg(
+                    upstream_ptr + up_row_off[:, None] + c_offs[None, :] * UP_COL_STRIDE,
+                    active,
+                    NEG_UPSTREAM,
+                ).to(work)
+                x = _load_maybe_neg(
+                    atom_ptr + atom_row_off[:, None] + c_offs[None, :] * ATOM_COL_STRIDE,
+                    active,
+                    NEG_ATOM,
+                ).to(work)
+                signal = (up / denom[:, None]) if NORMALIZE else up
+                atom_dot += tl.sum(x * signal, axis=1)
+                if NORMALIZE:
+                    num = tl.load(
+                        numerators_ptr + token_segment[:, None] * channels_i64 + c_offs[None, :], active, 0
+                    ).to(work)
+                    corr += tl.sum(-signal * (num / denom[:, None]), axis=1)
+                if NEED_ATOM:
+                    ga = tl.where(raw_w[:, None] != 0, signal * w[:, None], 0.0)
+                    tl.store(
+                        grad_atom_ptr + grad_atom_row[:, None] * channels_i64 + c_offs[None, :],
+                        _storage_cast(ga, grad_atom_ptr.dtype.element_ty),
+                        active,
+                    )
+            if NORMALIZE:
+                dm_total += atom_dot + tl.where(pos_cnt, corr, 0.0)
+            else:
+                dm_total += atom_dot
+
+        tl.store(grad_mask_ptr + m_row, _storage_cast(dm_total, grad_mask_ptr.dtype.element_ty), m_active)
+
+
+@triton.jit(do_not_specialize=("owned_batches", "M", "N", "K", "program_start"))
+def assignment_contract(
+    a_ptr,
+    b_ptr,
+    scale_ptr,
+    out_ptr,
+    owned_batches,
+    M,
+    N,
+    K,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    WORK_DTYPE: tl.constexpr,
+    DOUBLE: tl.constexpr,
+    INPUT_PRECISION: tl.constexpr,
+    OWNED_PREFIX: tl.constexpr,
+    REPEAT_PREFIX: tl.constexpr,
+    REPEATS: tl.constexpr,
+    A_BATCH_STRIDES: tl.constexpr,
+    A_STRIDE_M: tl.constexpr,
+    A_STRIDE_K: tl.constexpr,
+    B_BATCH_STRIDES: tl.constexpr,
+    B_STRIDE_K: tl.constexpr,
+    B_STRIDE_N: tl.constexpr,
+    SCALE_MODE: tl.constexpr = 0,
+    S_BATCH_STRIDES: tl.constexpr = (),
+    S_STRIDE: tl.constexpr = 0,
+    NEG_A: tl.constexpr = False,
+    NEG_B: tl.constexpr = False,
+    NEG_S: tl.constexpr = False,
+    program_start=None,
+) -> None:
+    pid0 = paged_program_id(program_start)
+    n_tile = feature_tile_id()
+    m_i64 = tl.cast(M, tl.int64)
+    n_i64 = tl.cast(N, tl.int64)
+    k_i64 = tl.cast(K, tl.int64)
+    if n_tile * BLOCK_N >= n_i64:
+        return
+    m_tiles = tl.cdiv(m_i64, BLOCK_M)
+    b_owned = pid0 // m_tiles
+    if b_owned >= owned_batches:
+        return
+    m_tile = pid0 % m_tiles
+
+    m_offs = m_tile * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    n_offs = n_tile * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+    m_mask = m_offs < m_i64
+    n_mask = n_offs < n_i64
+
+    a_owned_off = _coord_offset(b_owned, OWNED_PREFIX, A_BATCH_STRIDES)
+    b_owned_off = _coord_offset(b_owned, OWNED_PREFIX, B_BATCH_STRIDES)
+    if SCALE_MODE != 0:
+        s_owned_off = _coord_offset(b_owned, OWNED_PREFIX, S_BATCH_STRIDES)
+
+    acc_dtype: tl.constexpr = tl.float64 if DOUBLE else tl.float32
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
+
+    for rep in range(0, REPEATS):
+        rep_i64 = tl.cast(rep, tl.int64)
+        a_base = a_ptr + a_owned_off + _coord_offset(rep_i64, REPEAT_PREFIX, A_BATCH_STRIDES)
+        b_base = b_ptr + b_owned_off + _coord_offset(rep_i64, REPEAT_PREFIX, B_BATCH_STRIDES)
+        if SCALE_MODE != 0:
+            s_base = scale_ptr + s_owned_off + _coord_offset(rep_i64, REPEAT_PREFIX, S_BATCH_STRIDES)
+        if SCALE_MODE == 1:
+            s_m = _load_maybe_neg(s_base + m_offs * S_STRIDE, m_mask, NEG_S).to(WORK_DTYPE)
+
+        for k_start in range(0, k_i64, BLOCK_K):
+            if DOUBLE:
+                for kk in tl.static_range(BLOCK_K):
+                    k_idx = k_start + kk
+                    k_ok = k_idx < k_i64
+                    a_col = _load_maybe_neg(
+                        a_base + m_offs * A_STRIDE_M + k_idx * A_STRIDE_K,
+                        m_mask & k_ok,
+                        NEG_A,
+                    ).to(WORK_DTYPE)
+                    if SCALE_MODE == 1:
+                        a_col = a_col * s_m
+                    elif SCALE_MODE == 2:
+                        s_val = _load_maybe_neg(s_base + k_idx * S_STRIDE, k_ok, NEG_S).to(WORK_DTYPE)
+                        a_col = a_col * s_val
+                    b_row = _load_maybe_neg(
+                        b_base + k_idx * B_STRIDE_K + n_offs * B_STRIDE_N,
+                        n_mask & k_ok,
+                        NEG_B,
+                    ).to(WORK_DTYPE)
+                    acc += a_col[:, None] * b_row[None, :]
+            else:
+                k_offs = k_start + tl.arange(0, BLOCK_K).to(tl.int64)
+                k_mask = k_offs < k_i64
+                a_tile = _load_maybe_neg(
+                    a_base + m_offs[:, None] * A_STRIDE_M + k_offs[None, :] * A_STRIDE_K,
+                    m_mask[:, None] & k_mask[None, :],
+                    NEG_A,
+                ).to(WORK_DTYPE)
+                if SCALE_MODE == 1:
+                    a_tile = a_tile * s_m[:, None]
+                elif SCALE_MODE == 2:
+                    s_k = _load_maybe_neg(s_base + k_offs * S_STRIDE, k_mask, NEG_S).to(WORK_DTYPE)
+                    a_tile = a_tile * s_k[None, :]
+
+                b_tile = _load_maybe_neg(
+                    b_base + k_offs[:, None] * B_STRIDE_K + n_offs[None, :] * B_STRIDE_N,
+                    k_mask[:, None] & n_mask[None, :],
+                    NEG_B,
+                ).to(WORK_DTYPE)
+                if WORK_DTYPE == tl.float32:
+                    acc = tl.dot(a_tile, b_tile, acc, input_precision=INPUT_PRECISION)
+                else:
+                    acc = tl.dot(a_tile, b_tile, acc)
+
+    out_offsets = (b_owned * m_i64 + m_offs[:, None]) * n_i64 + n_offs[None, :]
+    tl.store(
+        out_ptr + out_offsets,
+        _storage_cast(acc, out_ptr.dtype.element_ty),
+        m_mask[:, None] & n_mask[None, :],
+    )
+
+
+@triton.jit(do_not_specialize=("cells", "atoms", "channels", "program_start"))
+def assignment_pack_features(
+    atom_ptr,
+    mask_ptr,
+    features_ptr,
+    cells,
+    atoms,
+    channels,
+    PREFIX: tl.constexpr,
+    ATOM_BATCH_STRIDES: tl.constexpr,
+    ATOM_ROW_STRIDE: tl.constexpr,
+    ATOM_COL_STRIDE: tl.constexpr,
+    MASK_BATCH_STRIDES: tl.constexpr,
+    MASK_ATOM_STRIDE: tl.constexpr,
+    NEG_ATOM: tl.constexpr = False,
+    NEG_MASK: tl.constexpr = False,
+    BLOCK: tl.constexpr = 256,
+    program_start=None,
+) -> None:
+    lane = paged_program_id(program_start) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    live = lane < cells
+    channels_i64 = tl.cast(channels, tl.int64)
+    atoms_i64 = tl.cast(atoms, tl.int64)
+    width = channels_i64 + 1
+    row = lane // width
+    col = lane % width
+    batch = row // atoms_i64
+    atom_idx = row % atoms_i64
+
+    work: tl.constexpr = features_ptr.dtype.element_ty
+    in_feature = live & (col < channels_i64)
+    atom_addr = _coord_offset(batch, PREFIX, ATOM_BATCH_STRIDES) + atom_idx * ATOM_ROW_STRIDE + col * ATOM_COL_STRIDE
+    mask_addr = _coord_offset(batch, PREFIX, MASK_BATCH_STRIDES) + atom_idx * MASK_ATOM_STRIDE
+
+    raw_val = _load_maybe_neg(atom_ptr + atom_addr, in_feature, NEG_ATOM).to(work)
+    value = tl.where(col < channels_i64, raw_val, tl.full(lane.shape, 1.0, work))
+    weight = _load_maybe_neg(mask_ptr + mask_addr, live, NEG_MASK).to(work)
+    tl.store(features_ptr + lane, value * weight, live)
+
+
+@triton.jit(do_not_specialize=("cells", "channels", "program_start"))
+def assignment_finish_mean(
+    totals_ptr,
+    offset_ptr,
+    out_ptr,
+    cells,
+    channels,
+    BLOCK: tl.constexpr = 256,
+    program_start=None,
+) -> None:
+    lane = paged_program_id(program_start) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    live = lane < cells
+    channels_i64 = tl.cast(channels, tl.int64)
+    row = lane // channels_i64
+    col = lane % channels_i64
+    base = totals_ptr + row * (channels_i64 + 1)
+    work: tl.constexpr = totals_ptr.dtype.element_ty
+    epsilon = tl.load(offset_ptr).to(work)
+    count = tl.load(base + channels_i64, live, 0.0)
+    numerator = tl.load(base + col, live, 0.0)
+    mean = divide_rn(numerator, tl.where(count > 0, count + epsilon, 1.0))
+    tl.store(out_ptr + lane, _storage_cast(mean, out_ptr.dtype.element_ty), live)
+
+
+@triton.jit(do_not_specialize=("rows", "tokens", "channels", "program_start"))
+def assignment_vjp_signal(
+    totals_ptr,
+    upstream_ptr,
+    offset_ptr,
+    signal_ptr,
+    rows,
+    tokens,
+    channels,
+    PREFIX: tl.constexpr,
+    UP_BATCH_STRIDES: tl.constexpr,
+    UP_ROW_STRIDE: tl.constexpr,
+    UP_COL_STRIDE: tl.constexpr,
+    NEG_UPSTREAM: tl.constexpr = False,
+    BLOCK: tl.constexpr = 256,
+    program_start=None,
+) -> None:
+    row = paged_program_id(program_start)
+    if row >= rows:
+        return
+    tokens_i64 = tl.cast(tokens, tl.int64)
+    channels_i64 = tl.cast(channels, tl.int64)
+    work: tl.constexpr = totals_ptr.dtype.element_ty
+    total_base = totals_ptr + row * (channels_i64 + 1)
+    up_base = (
+        upstream_ptr + _coord_offset(row // tokens_i64, PREFIX, UP_BATCH_STRIDES) + (row % tokens_i64) * UP_ROW_STRIDE
+    )
+    out_base = signal_ptr + row * (channels_i64 + 1)
+
+    count = tl.load(total_base + channels_i64)
+    positive = count > 0.0
+    epsilon = tl.load(offset_ptr).to(work)
+    divisor = tl.where(positive, count + epsilon, 1.0)
+    lanes = tl.arange(0, BLOCK).to(tl.int64)
+    accumulated = tl.full((BLOCK,), 0.0, work)
+
+    for begin in range(0, channels_i64, BLOCK):
+        c = begin + lanes
+        live = c < channels_i64
+        seed = _load_maybe_neg(up_base + c * UP_COL_STRIDE, live, NEG_UPSTREAM).to(work)
+        ratio_seed = divide_rn(seed, divisor)
+        tl.store(out_base + c, ratio_seed, live)
+        num = tl.load(total_base + c, live, 0.0)
+        accumulated += tl.where(live, ratio_seed * divide_rn(num, divisor), 0.0)
+    tl.store(out_base + channels_i64, tl.where(positive, -tl.sum(accumulated, 0), 0.0))
+
+
+@triton.jit(do_not_specialize=("owned_elements", "atoms", "channels", "program_start"))
+def assignment_vjp_finish_atom(
+    packed_ptr,
+    mask_ptr,
+    dx_ptr,
+    owned_elements,
+    atoms,
+    channels,
+    EXTRA_COL: tl.constexpr,
+    OWNED_PREFIX: tl.constexpr,
+    REPEAT_PREFIX: tl.constexpr,
+    REPEATS: tl.constexpr,
+    PACKED_BATCH_STRIDES: tl.constexpr,
+    MASK_BATCH_STRIDES: tl.constexpr,
+    MASK_ATOM_STRIDE: tl.constexpr,
+    NEG_MASK: tl.constexpr = False,
+    BLOCK: tl.constexpr = 256,
+    program_start=None,
+) -> None:
+    idx = paged_program_id(program_start) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    live = idx < owned_elements
+    atoms_i64 = tl.cast(atoms, tl.int64)
+    channels_i64 = tl.cast(channels, tl.int64)
+    packed_width = channels_i64 + EXTRA_COL
+
+    c = idx % channels_i64
+    ba = idx // channels_i64
+    a = ba % atoms_i64
+    b_owned = ba // atoms_i64
+
+    p_owned = _coord_offset(b_owned, OWNED_PREFIX, PACKED_BATCH_STRIDES)
+    m_owned = _coord_offset(b_owned, OWNED_PREFIX, MASK_BATCH_STRIDES)
+    work: tl.constexpr = packed_ptr.dtype.element_ty
+    total = tl.zeros((BLOCK,), dtype=work)
+
+    for rep in range(0, REPEATS):
+        rep_i64 = tl.cast(rep, tl.int64)
+        p_off = p_owned + _coord_offset(rep_i64, REPEAT_PREFIX, PACKED_BATCH_STRIDES) + a * packed_width + c
+        m_off = m_owned + _coord_offset(rep_i64, REPEAT_PREFIX, MASK_BATCH_STRIDES) + a * MASK_ATOM_STRIDE
+        q = tl.load(packed_ptr + p_off, live, 0.0)
+        factor = _load_maybe_neg(mask_ptr + m_off, live, NEG_MASK).to(work)
+        total += q * factor
+
+    tl.store(dx_ptr + idx, _storage_cast(total, dx_ptr.dtype.element_ty), live)
+
+
+@triton.jit(do_not_specialize=("owned_elements", "channels", "program_start"))
+def assignment_vjp_finish_mask(
+    packed_ptr,
+    atom_ptr,
+    dm_ptr,
+    owned_elements,
+    channels,
+    EXTRA_COL: tl.constexpr,
+    OWNED_SHAPE: tl.constexpr,
+    REPEAT_SHAPE: tl.constexpr,
+    REPEATS: tl.constexpr,
+    PACKED_ROW_STRIDES: tl.constexpr,
+    ATOM_ROW_STRIDES: tl.constexpr,
+    ATOM_COL_STRIDE: tl.constexpr,
+    NEG_ATOM: tl.constexpr = False,
+    BLOCK_C: tl.constexpr = 64,
+    program_start=None,
+) -> None:
+    slot = paged_program_id(program_start)
+    if slot >= owned_elements:
+        return
+    channels_i64 = tl.cast(channels, tl.int64)
+    work: tl.constexpr = packed_ptr.dtype.element_ty
+
+    p_owned = _coord_offset(slot, OWNED_SHAPE, PACKED_ROW_STRIDES)
+    x_owned = _coord_offset(slot, OWNED_SHAPE, ATOM_ROW_STRIDES)
+    lanes = tl.arange(0, BLOCK_C).to(tl.int64)
+    total = tl.full((), 0.0, work)
+
+    for rep in range(0, REPEATS):
+        rep_i64 = tl.cast(rep, tl.int64)
+        p_row = packed_ptr + p_owned + _coord_offset(rep_i64, REPEAT_SHAPE, PACKED_ROW_STRIDES)
+        x_row = atom_ptr + x_owned + _coord_offset(rep_i64, REPEAT_SHAPE, ATOM_ROW_STRIDES)
+        dot_acc = tl.full((BLOCK_C,), 0.0, work)
+        for begin in range(0, channels_i64, BLOCK_C):
+            c = begin + lanes
+            c_live = c < channels_i64
+            q = tl.load(p_row + c, c_live, 0.0)
+            x = _load_maybe_neg(x_row + c * ATOM_COL_STRIDE, c_live, NEG_ATOM).to(work)
+            dot_acc += q * x
+        row_sum = tl.sum(dot_acc, 0)
+        if EXTRA_COL > 0:
+            row_sum += tl.load(p_row + channels_i64)
+        total += row_sum
+
+    tl.store(dm_ptr + slot, _storage_cast(total, dm_ptr.dtype.element_ty))

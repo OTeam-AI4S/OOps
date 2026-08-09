@@ -38,19 +38,33 @@ from ._assignment_mean import (
     _autograd_backward,
     _setup_context,
 )
-from .assignment import _assignment_totals, _contract_assignment
+from .assignment import _dispatch_contract, _dispatch_totals
 
 
-def _assignment_mean_transform(atom: Tensor, weights: Tensor, mask: Tensor, offset: Tensor) -> Tensor:
-    return _TransformMean.apply(atom, weights, mask, offset)[0]
+def _assignment_mean_transform(
+    atom: Tensor,
+    weights: Tensor,
+    mask: Tensor,
+    offset: Tensor,
+    work_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+) -> Tensor:
+    return _TransformMean.apply(atom, weights, mask, offset, work_dtype, out_dtype)[0]
 
 
-def _compiled_assignment_mean_dual(atom, weights, mask, offset):
+def _compiled_assignment_mean_dual(
+    atom: Tensor,
+    weights: Tensor,
+    mask: Tensor,
+    offset: Tensor,
+    work_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+) -> Tensor:
     primal, direction = forward_ad.unpack_dual(weights)
-    output, features, totals = _assignment_mean_forward(atom, primal, mask, offset)
+    output, features, totals = _assignment_mean_forward(atom, primal, mask, offset, work_dtype, out_dtype)
     if direction is None:
         return output
-    tangent = _weight_direction(atom, primal, mask, offset, direction, features, totals, output.shape)
+    tangent = _weight_direction(atom, primal, mask, offset, direction, features, totals, output.shape, out_dtype)
     return forward_ad.make_dual(output, tangent)
 
 
@@ -133,56 +147,75 @@ def _batch_mean_hvp(info, in_dims, atom, weights, mask, offset, upstream, hx, hw
     return tuple(grad.reshape(info.batch_size, *shape) for grad, shape in zip(gradients, shapes, strict=True)), (0,) * 4
 
 
-def _native_direction(features: Tensor, totals: Tensor, offset: Tensor, direction: Tensor) -> Tensor:
+def _native_direction(
+    features: Tensor,
+    totals: Tensor,
+    offset: Tensor,
+    direction: Tensor,
+    out_dtype: torch.dtype,
+) -> Tensor:
+    work_dtype = totals.dtype
     count = totals[..., -1:]
     positive = count > 0
-    divisor = torch.where(positive, count + offset, 1.0)
-    change = _contract_assignment(direction.transpose(-1, -2), features)
+    divisor = torch.where(positive, count + offset.to(work_dtype), 1.0)
+    change = _dispatch_contract(direction, features, transpose_left=True, work_dtype=work_dtype, out_dtype=work_dtype)
     count_change = torch.where(positive, change[..., -1:], 0.0)
-    return (change[..., :-1] - (totals[..., :-1] / divisor) * count_change) / divisor
+    return ((change[..., :-1] - (totals[..., :-1] / divisor) * count_change) / divisor).to(out_dtype)
 
 
 class _TransformMean(torch.autograd.Function):
     @staticmethod
-    def forward(atom: Tensor, weights: Tensor, mask: Tensor, offset: Tensor):
-        return _assignment_mean_forward(atom, weights, mask, offset)
+    def forward(
+        atom: Tensor,
+        weights: Tensor,
+        mask: Tensor,
+        offset: Tensor,
+        work_dtype: torch.dtype,
+        out_dtype: torch.dtype,
+    ):
+        return _assignment_mean_forward(atom, weights, mask, offset, work_dtype, out_dtype)
 
     @staticmethod
     def setup_context(ctx, inputs, output):
         _setup_context(ctx, inputs, output)
-        ctx.save_for_forward(*inputs, output[1], output[2])
+        ctx.save_for_forward(*inputs[:4], output[1], output[2])
         ctx.output_shape = output[0].shape
+        ctx.out_dtype = inputs[5]
 
     backward = staticmethod(_autograd_backward)
 
     @staticmethod
-    def jvp(ctx, _atom_tangent, direction, _mask_tangent, _offset_tangent):
+    def jvp(ctx, _atom_tangent, direction, _mask_tangent, _offset_tangent, _work_t, _out_t):
         if direction is None:
             return (None,) * 3
         atom, weights, mask, offset, features, totals = ctx.saved_tensors
-        result = _weight_direction(atom, weights, mask, offset, direction, features, totals, ctx.output_shape)
+        result = _weight_direction(
+            atom, weights, mask, offset, direction, features, totals, ctx.output_shape, ctx.out_dtype
+        )
         return result, None, None
 
     @staticmethod
-    def vmap(info, in_dims, atom, weights, mask, offset):
+    def vmap(info, in_dims, atom, weights, mask, offset, work_dtype, out_dtype):
         a, w, m = _batch_operands((atom, weights, mask), in_dims[:3], (2, 2, 1))
-        output, features, totals = _TransformMean.apply(a, w, m, offset)
+        output, features, totals = _TransformMean.apply(a, w, m, offset, work_dtype, out_dtype)
         features = features.expand(info.batch_size, *features.shape[1:])
         return (output, features, totals), (0, 0, 0)
 
 
-def _weight_direction(atom, weights, mask, offset, direction, features, totals, output_shape):
+def _weight_direction(atom, weights, mask, offset, direction, features, totals, output_shape, out_dtype):
     if statically_known_true((prod(output_shape) == 0) | (atom.shape[-2] == 0)):
         zero = empty_with_dependencies(
-            torch.zeros((), device=atom.device, dtype=atom.dtype), atom, weights, mask, direction
+            torch.zeros((), device=atom.device, dtype=out_dtype), atom, weights, mask, direction
         )
         return zero.expand(output_shape)
     needs_derivative = torch.is_grad_enabled() and (
         functorch_transforms_active() or any(tensor.requires_grad for tensor in (atom, weights, mask, direction))
     )
     with torch.no_grad():
-        native = _native_direction(features, totals, offset, direction)
+        native = _native_direction(features, totals, offset, direction, out_dtype)
     if needs_derivative:
-        derivative = _native_direction(*_assignment_totals(atom, weights, mask), offset, direction)
+        derivative = _native_direction(
+            *_dispatch_totals(atom, weights, mask, work_dtype=totals.dtype), offset, direction, out_dtype
+        )
         return _AttachDerivative.apply(native, derivative)
     return native

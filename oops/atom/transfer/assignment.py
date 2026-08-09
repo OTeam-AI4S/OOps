@@ -21,20 +21,15 @@
 
 from __future__ import annotations
 
-from math import prod
-
 import torch
 from torch import Tensor
 from torch._prims_common import make_contiguous_strides_for
-from torch.autograd import forward_ad
-from torch.fx.experimental.symbolic_shapes import has_free_unbacked_symbols, statically_known_true
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from oops.runtime import (
     HALF_DTYPES,
     STANDARD_FLOAT_DTYPES,
-    broadcast_shapes,
     has_forward_mode_tangent,
-    is_compiling,
     needs_grad,
     unsupported,
 )
@@ -123,118 +118,65 @@ def _assignment_directions(operands, directions):
     )
 
 
-def _contract_assignment(left: Tensor, right: Tensor, *, transpose_left: bool = False) -> Tensor:
-    opaque = False
-    if is_compiling():
-        opaque = has_free_unbacked_symbols(left) or has_free_unbacked_symbols(right)
-        if not opaque and forward_ad._current_level < 0 and needs_grad(left, right):
-            # A data-dependent slice can have a backed width in Dynamo and an unbacked width in AOT.
-            reduction = left.shape[-2 if transpose_left else -1]
-            opaque = not (statically_known_true(reduction > 0) or statically_known_true(reduction == 0))
-    if opaque:
-        return _assignment_contract(left, right, transpose_left=transpose_left)
-    return _assignment_matmul(left.mT if transpose_left else left, right)
+def _dispatch_contract(
+    left: Tensor,
+    right: Tensor,
+    *,
+    transpose_left: bool = False,
+    transpose_right: bool = False,
+    target_shape: tuple[int, ...] | None = None,
+    work_dtype: torch.dtype | None = None,
+    out_dtype: torch.dtype | None = None,
+) -> Tensor:
+    if left.is_cuda:
+        from .triton import triton_assignment_contract
+
+        return triton_assignment_contract(
+            left,
+            right,
+            transpose_left=transpose_left,
+            transpose_right=transpose_right,
+            target_batch=None if target_shape is None else target_shape[:-2],
+            work_dtype=work_dtype,
+            out_dtype=out_dtype,
+        )
+    from . import native
+
+    resolved_work = torch.promote_types(left.dtype, right.dtype) if work_dtype is None else work_dtype
+    if not resolved_work.is_floating_point:
+        resolved_work = torch.float32
+    resolved_out = resolved_work if out_dtype is None else out_dtype
+    return native._cpu_contract_assignment(
+        left.to(resolved_work),
+        right.to(resolved_work),
+        transpose_left=transpose_left,
+        transpose_right=transpose_right,
+        target_shape=target_shape,
+    ).to(resolved_out)
 
 
-def _assignment_matmul(matrix: Tensor, features: Tensor) -> Tensor:
-    # Matmul can use a zero batch stride for globally shared operands. For partial
-    # sharing, fold the sample axes into the feature columns to avoid packing repeated matrices.
-    if matrix.layout == features.layout == torch.strided:
-        rank = max(matrix.ndim, features.ndim)
-        prefix = (1,) * (rank - matrix.ndim) + matrix.shape[:-2]
-        batch = (1,) * (rank - features.ndim) + features.shape[:-2]
-        if any(statically_known_true(size != 1) for size in prefix) and any(
-            statically_known_true((m == 1) & (f != 1)) for m, f in zip(prefix, batch, strict=True)
-        ):
-            return torch.einsum("...ij,...jk->...ik", matrix, features)
-    return matrix @ features
-
-
-def _assignment_totals(
-    atom: Tensor, weights: Tensor, mask: Tensor | None, *, transpose_left: bool = False
+def _dispatch_totals(
+    atom: Tensor,
+    weights: Tensor,
+    mask: Tensor | None,
+    *,
+    work_dtype: torch.dtype | None = None,
 ) -> tuple[Tensor, Tensor]:
-    work_dtype = torch.float64 if atom.dtype == torch.float64 else torch.float32
-    unit = torch.ones((*atom.shape[:-1], 1), device=atom.device, dtype=work_dtype)
-    features = torch.cat((atom.to(work_dtype), unit), dim=-1)
-    if mask is not None:
-        features = features * mask.to(work_dtype).unsqueeze(-1)
-    weights = weights.to(work_dtype)
-    left = weights if transpose_left else weights.mT
-    return features, _contract_assignment(left, features, transpose_left=transpose_left)
-
-
-def _assignment_mean(totals: Tensor, offset: Tensor | float) -> Tensor:
-    count = totals[..., -1:]
-    divisor = torch.where(count > 0, count + offset, 1.0)
-    return totals[..., :-1] / divisor
-
-
-def _native_vjp(
-    atom: Tensor,
-    weights: Tensor,
-    mask: Tensor,
-    offset: Tensor,
-    upstream: Tensor,
-    needs: tuple[bool, bool, bool],
-) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
-    features, totals = _assignment_totals(atom, weights, mask)
-    return _assignment_vjp(atom, weights, mask, offset, upstream, needs, features, totals)
-
-
-def _assignment_vjp(
-    atom: Tensor,
-    weights: Tensor,
-    mask: Tensor,
-    offset: Tensor,
-    upstream: Tensor,
-    needs: tuple[bool, bool, bool],
-    features: Tensor,
-    totals: Tensor,
-) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
-    values, count = totals[..., :-1], totals[..., -1:]
-    positive = count > 0
-    divisor = torch.where(positive, count + offset, 1.0)
-    signal = upstream / divisor
-    mass = -(signal * (values / divisor)).sum(dim=-1, keepdim=True)
-    grad_totals = torch.cat((signal, torch.where(positive, mass, 0.0)), dim=-1)
-    need_atom, need_weights, need_mask = needs
-    dw = (
-        _contract_assignment(features, grad_totals.transpose(-1, -2)).sum_to_size(weights.shape)
-        if need_weights
-        else None
+    resolved_work = (
+        (torch.float64 if atom.dtype is torch.float64 else torch.float32) if work_dtype is None else work_dtype
     )
-    dx = dm = None
-    if need_atom or need_mask:
-        projection = _contract_assignment(weights, grad_totals)
-        grad_features = projection[..., :-1]
-        if need_atom:
-            dx = (grad_features * mask.unsqueeze(-1)).sum_to_size(atom.shape)
-        if need_mask:
-            dm = ((grad_features * atom).sum(dim=-1) + projection[..., -1]).sum_to_size(mask.shape)
-    return dx, dw, dm
-
-
-def _projected_weight_adjoint(features, signal, weight):
-    prefix = signal.shape[:-2]
-    features = features.expand(*prefix, *features.shape[-2:])
-    rank = len(prefix)
-    kept, shared, shape, replicas = _repeat_axes(prefix, weight.shape[:-2])
-    reduction = features.shape[-1] * prod(replicas)
-    order = (*kept, rank, *shared, rank + 1)
-    left = features.permute(order).reshape(*shape, features.shape[-2], reduction)
-    right = signal.permute(order).reshape(*shape, signal.shape[-2], reduction)
-    return (left @ right.transpose(-1, -2)).reshape(weight.shape).contiguous()
-
-
-def _shared_projection(matrix, operand):
-    prefix = operand.shape[:-2]
-    rank = len(prefix)
-    kept, shared, shape, replicas = _repeat_axes(prefix, matrix.shape[:-2])
-    order = (*kept, rank, *shared, rank + 1)
-    left = matrix.reshape(*shape, *matrix.shape[-2:])
-    right = operand.permute(order).reshape(*shape, operand.shape[-2], prod(replicas) * operand.shape[-1])
-    projected = (left @ right).reshape(*shape, matrix.shape[-2], *replicas, operand.shape[-1])
-    return projected.permute(tuple(order.index(i) for i in range(rank + 2)))
+    unit = torch.ones((*atom.shape[:-1], 1), device=atom.device, dtype=resolved_work)
+    features = torch.cat((atom.to(resolved_work), unit), dim=-1)
+    if mask is not None:
+        features = features * mask.to(resolved_work).unsqueeze(-1)
+    totals = _dispatch_contract(
+        weights,
+        features,
+        transpose_left=True,
+        work_dtype=resolved_work,
+        out_dtype=resolved_work,
+    )
+    return features, totals
 
 
 def _native_hvp(
@@ -250,30 +192,46 @@ def _native_hvp(
     features: Tensor | None = None,
     totals: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    packed_state = features is not None
+    if totals is not None:
+        work_dtype = totals.dtype
+    elif any(t.dtype is torch.float64 for t in (atom, weights, mask, upstream)):
+        work_dtype = torch.float64
+    else:
+        work_dtype = torch.float32
+
     mask_shape = mask.shape
-    mask, mask_direction = mask.unsqueeze(-1), mask_direction.unsqueeze(-1)
-    unit = torch.ones((*atom.shape[:-1], 1), device=atom.device, dtype=atom.dtype)
-    basis = torch.cat((atom, unit), dim=-1)
-    direction = torch.cat((atom_direction, torch.zeros_like(unit)), dim=-1)
-    if features is None:
-        features = basis * mask
-    feature_change = direction * mask + basis * mask_direction
+    atom_w = atom.to(work_dtype)
+    weights_w = weights.to(work_dtype)
+    mask_u = mask.to(work_dtype).unsqueeze(-1)
+    offset_w = offset.to(work_dtype)
+    up_w = upstream.to(work_dtype)
+    ax_w = atom_direction.to(work_dtype)
+    aw_w = weight_direction.to(work_dtype)
+    am_u = mask_direction.to(work_dtype).unsqueeze(-1)
 
-    transpose = weights.transpose(-1, -2)
-    transpose_change = weight_direction.transpose(-1, -2)
-    if totals is None:
-        totals = _contract_assignment(transpose, features)
-    totals_change = _contract_assignment(transpose_change, features) + _contract_assignment(transpose, feature_change)
+    unit = torch.ones((*atom_w.shape[:-1], 1), device=atom.device, dtype=work_dtype)
+    basis = torch.cat((atom_w, unit), dim=-1)
+    direction = torch.cat((ax_w, torch.zeros_like(unit)), dim=-1)
+    features_w = basis * mask_u if features is None else features.to(work_dtype)
+    feature_change = direction * mask_u + basis * am_u
 
-    count = totals[..., -1:]
+    totals_w = (
+        _dispatch_contract(weights_w, features_w, transpose_left=True, work_dtype=work_dtype, out_dtype=work_dtype)
+        if totals is None
+        else totals.to(work_dtype)
+    )
+    totals_change = _dispatch_contract(
+        aw_w, features_w, transpose_left=True, work_dtype=work_dtype, out_dtype=work_dtype
+    ) + _dispatch_contract(weights_w, feature_change, transpose_left=True, work_dtype=work_dtype, out_dtype=work_dtype)
+
+    count = totals_w[..., -1:]
     active = count > 0
-    divisor = torch.where(active, count + offset, 1.0)
+    divisor = torch.where(active, count + offset_w, 1.0)
     divisor_change = torch.where(active, totals_change[..., -1:], 0.0)
     relative_change = divisor_change / divisor
-    output = totals[..., :-1] / divisor
+    output = totals_w[..., :-1] / divisor
     output_change = totals_change[..., :-1] / divisor - output * relative_change
-    signal = upstream / divisor
+    signal = up_w / divisor
     signal_change = -signal * relative_change
     center = torch.where(active, -(signal * output).sum(dim=-1, keepdim=True), 0.0)
     center_change = torch.where(
@@ -284,22 +242,32 @@ def _native_hvp(
     cotangent = torch.cat((signal, center), dim=-1)
     cotangent_change = torch.cat((signal_change, center_change), dim=-1)
 
-    if packed_state:
-        weight_grad = _projected_weight_adjoint(feature_change, cotangent, weights)
-        weight_grad.add_(_projected_weight_adjoint(features, cotangent_change, weights))
-    else:
-        weight_grad = _contract_assignment(feature_change, cotangent.transpose(-1, -2))
-        weight_grad = weight_grad + _contract_assignment(features, cotangent_change.transpose(-1, -2))
-    projected = _contract_assignment(weights, cotangent)
-    projection_change = _contract_assignment(weight_direction, cotangent)
-    projection_change = projection_change + _contract_assignment(weights, cotangent_change)
-    atom_grad = projection_change[..., :-1] * mask + projected[..., :-1] * mask_direction
+    weight_grad = _dispatch_contract(
+        feature_change,
+        cotangent,
+        transpose_right=True,
+        target_shape=tuple(weights.shape),
+        work_dtype=work_dtype,
+        out_dtype=work_dtype,
+    ) + _dispatch_contract(
+        features_w,
+        cotangent_change,
+        transpose_right=True,
+        target_shape=tuple(weights.shape),
+        work_dtype=work_dtype,
+        out_dtype=work_dtype,
+    )
+    projected = _dispatch_contract(weights_w, cotangent, work_dtype=work_dtype, out_dtype=work_dtype)
+    projection_change = _dispatch_contract(
+        aw_w, cotangent, work_dtype=work_dtype, out_dtype=work_dtype
+    ) + _dispatch_contract(weights_w, cotangent_change, work_dtype=work_dtype, out_dtype=work_dtype)
+    atom_grad = projection_change[..., :-1] * mask_u + projected[..., :-1] * am_u
     mask_grad = (projection_change * basis + projected * direction).sum(dim=-1)
     return (
-        atom_grad.sum_to_size(atom.shape),
-        weight_grad.sum_to_size(weights.shape),
-        mask_grad.sum_to_size(mask_shape),
-        output_change,
+        atom_grad.sum_to_size(atom.shape).to(atom.dtype),
+        weight_grad.to(weights.dtype),
+        mask_grad.sum_to_size(mask_shape).to(mask.dtype),
+        output_change.to(upstream.dtype),
     )
 
 
@@ -309,6 +277,7 @@ def _native_hvp(
     schema="(Tensor gradient, SymInt[] shape, int dim, SymInt live) -> Tensor",
 )
 def _compact_slice_gradient(gradient: Tensor, shape: tuple[int, ...], dim: int, live: int) -> Tensor:
+    del dim
     if live:
         return gradient.clone(memory_format=torch.contiguous_format)
     return gradient.new_zeros(()).expand(shape)
@@ -316,15 +285,17 @@ def _compact_slice_gradient(gradient: Tensor, shape: tuple[int, ...], dim: int, 
 
 @_compact_slice_gradient.register_fake
 def _compact_slice_gradient_fake(gradient: Tensor, shape: tuple[int, ...], dim: int, live: int) -> Tensor:
+    del dim
     return gradient.new_empty_strided(shape, tuple(live * stride for stride in make_contiguous_strides_for(shape)))
 
 
 def _setup_compact_slice_gradient(ctx, inputs, output):
+    del output
     _, _, ctx.dim, ctx.live = inputs
 
 
-def _compact_slice_gradient_backward(ctx, gradient):
-    return _narrow_assignment(gradient, ctx.dim, ctx.live), None, None, None
+def _compact_slice_gradient_backward(ctx, upstream):
+    return _narrow_assignment(upstream, ctx.dim, ctx.live), None, None, None
 
 
 _compact_slice_gradient.register_autograd(_compact_slice_gradient_backward, setup_context=_setup_compact_slice_gradient)
@@ -341,18 +312,19 @@ class _AssignmentSlice(torch.autograd.Function):
 
     @staticmethod
     def setup_context(ctx, inputs, output):
+        del output
         operand, ctx.dim, ctx.live = inputs
         ctx.shape = operand.shape
         ctx.set_materialize_grads(False)
 
     @staticmethod
-    def backward(ctx, gradient):
-        if gradient is None or statically_known_true(ctx.live == 1):
-            return gradient, None, None
+    def backward(ctx, upstream):
+        if upstream is None or statically_known_true(ctx.live == 1):
+            return upstream, None, None
         if statically_known_true(ctx.live == 0):
             # The incoming cotangent is empty. Its sum retains the higher-order edge.
-            return gradient.sum(dtype=gradient.dtype).expand(ctx.shape), None, None
-        return _compact_slice_gradient(gradient, ctx.shape, ctx.dim, ctx.live), None, None
+            return upstream.sum(dtype=upstream.dtype).expand(ctx.shape), None, None
+        return _compact_slice_gradient(upstream, ctx.shape, ctx.dim, ctx.live), None, None
 
     @staticmethod
     def jvp(ctx, tangent, _dim, _live):
@@ -367,65 +339,5 @@ def _narrow_assignment(operand: Tensor, dim: int, live: int) -> Tensor:
     return operand.narrow(dim, 0, live * operand.shape[dim])
 
 
-@torch.library.custom_op(
-    "oops::_atom_assignment_contract",
-    mutates_args=(),
-    schema="(Tensor left, Tensor right, SymInt[]? shape=None, bool transpose_left=False) -> Tensor",
-)
-def _assignment_contract(
-    left: Tensor, right: Tensor, shape: list[int] | None = None, transpose_left: bool = False
-) -> Tensor:
-    with torch.autocast(left.device.type, enabled=False):
-        output = _assignment_matmul(left.mT if transpose_left else left, right)
-        return (output if shape is None else output.sum_to_size(shape)).contiguous()
-
-
-def _assignment_contract_shape(left: Tensor, right: Tensor, transpose_left: bool) -> tuple[int, ...]:
-    symbolic = has_free_unbacked_symbols(left) or has_free_unbacked_symbols(right)
-    prefix = broadcast_shapes(left.shape[:-2], right.shape[:-2], symbolic=symbolic)
-    return (*prefix, left.shape[-1 if transpose_left else -2], right.shape[-1])
-
-
-@_assignment_contract.register_fake
-def _fake_assignment_contract(
-    left: Tensor, right: Tensor, shape: list[int] | None = None, transpose_left: bool = False
-) -> Tensor:
-    return left.new_empty(_assignment_contract_shape(left, right, transpose_left) if shape is None else shape)
-
-
-def _setup_assignment_context(ctx, inputs, output) -> None:
-    left, right, ctx.shape, ctx.transpose_left = inputs
-    ctx.save_for_backward(left, right)
-
-
-def _assignment_backward(ctx, gradient: Tensor) -> tuple[Tensor | None, Tensor | None, None, None]:
-    left, right = ctx.saved_tensors
-    if ctx.shape is not None:
-        gradient = gradient.expand(_assignment_contract_shape(left, right, ctx.transpose_left))
-    # The owning operand's singleton dimensions are only known at execution.
-    left_grad = right_grad = None
-    if ctx.needs_input_grad[0]:
-        if ctx.transpose_left:
-            left_grad = _assignment_contract(right.conj(), gradient.mT, left.shape)
-        else:
-            left_grad = _assignment_contract(gradient, right.mH, left.shape)
-    if ctx.needs_input_grad[1]:
-        adjoint = left.conj() if ctx.transpose_left else left.mH
-        right_grad = _assignment_contract(adjoint, gradient, right.shape)
-    return left_grad, right_grad, None, None
-
-
-_assignment_contract.register_autograd(_assignment_backward, setup_context=_setup_assignment_context)
-
-
 _NEGATIVE_DISPATCH = torch.library.Library("oops", "IMPL", "Negative")
-for _op in ("_atom_assignment_slice_gradient", "_atom_assignment_contract"):
-    _NEGATIVE_DISPATCH.impl(_op, torch.library.fallthrough_kernel)
-
-
-def _repeat_axes(prefix, batch_shape):
-    rank = len(prefix)
-    owned = (1,) * (rank - len(batch_shape)) + tuple(batch_shape)
-    shared = tuple(i for i in range(rank) if owned[i] == 1 and prefix[i] != 1)
-    kept = tuple(i for i in range(rank) if i not in shared)
-    return kept, shared, tuple(prefix[i] for i in kept), tuple(prefix[i] for i in shared)
+_NEGATIVE_DISPATCH.impl("_atom_assignment_slice_gradient", torch.library.fallthrough_kernel)

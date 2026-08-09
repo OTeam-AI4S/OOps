@@ -22,8 +22,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import Literal
 
 import torch
 
@@ -32,383 +30,182 @@ from oops.core import (
     LaunchProfileDelta,
     TargetDescriptor,
     TargetProfile,
-    select_launch_candidates,
     select_launch_config,
     target_delta_changes_config,
     validate_positive_parameters,
 )
-from oops.core._math import _ceil_div, _next_power_of_two, _require_power_of_two
-from oops.runtime import HALF_DTYPES
-from oops.runtime.cuda import MAX_FEATURE_TILES, _grid_3d_fits, feature_grid
+from oops.core._math import _next_power_of_two, _require_power_of_two
 from oops.runtime.tiles import _require_num_warps
 
-AtomToTokenReductionKind = Literal["regular", "sorted"]
-
-
-_MASK_PLAN_KIND = {
-    "regular": 0,
-    "sorted": 2,
-}
-
 
 @dataclass(frozen=True, slots=True)
-class AtomToTokenReductionProblem:
-    batch: int
+class IndexedTransferProblem:
+    rows: int
     atoms: int
-    num_tokens: int
+    tokens: int
     channels: int
     dtype: torch.dtype
-    kind: AtomToTokenReductionKind
-    width: int
-    has_atom_mask: bool
-    mask_batch_repeat: int
+    has_mask: bool
+    normalize: bool
+    backward: bool
+    nested: bool
 
     def __post_init__(self) -> None:
         validate_positive_parameters(
-            batch=self.batch,
+            rows=self.rows,
             atoms=self.atoms,
-            num_tokens=self.num_tokens,
+            tokens=self.tokens,
             channels=self.channels,
-            width=self.width,
-            mask_batch_repeat=self.mask_batch_repeat,
         )
-        if self.kind not in _MASK_PLAN_KIND:
-            raise ValueError(f"unknown atom-to-token mean kind: {self.kind}")
-        if self.batch % self.mask_batch_repeat:
-            raise ValueError("mask_batch_repeat must divide the flattened batch")
 
 
 @dataclass(frozen=True, slots=True)
-class AtomToTokenReductionConfig:
-    block_channels: int = 64
-    block_atoms: int = 64
-    num_warps: int = 2
-
-    def __post_init__(self) -> None:
-        _require_power_of_two("atom-to-token block_channels", self.block_channels)
-        _require_power_of_two("atom-to-token block_atoms", self.block_atoms)
-        if self.block_atoms * self.block_channels > 1 << 20:
-            raise ValueError("atom-to-token tile exceeds Triton's block-tensor element limit")
-        _require_num_warps("atom-to-token num_warps", self.num_warps)
-
-
-@dataclass(frozen=True, slots=True)
-class AtomToTokenReductionPlan:
-    problem: AtomToTokenReductionProblem
-    segment_grid: tuple[int, int, int]
-    flat_output_shape: tuple[int, int, int]
-    flat_atom_shape: tuple[int, int, int]
-    block_channels: int
-    block_atoms: int
-    num_warps: int
-    max_iters: int
-    accumulate_fp32: bool
-    mask_plan_kind: int
-
-    def grid_fits(self) -> bool:
-        return _segment_grid_fits(self.segment_grid)
-
-
-@dataclass(frozen=True, slots=True)
-class AtomToTokenReductionSchedule:
-    config: AtomToTokenReductionConfig
-
-    def resolve(self, problem: AtomToTokenReductionProblem) -> AtomToTokenReductionPlan:
-        if not torch.compiler.is_compiling():
-            return _cached_atom_to_token_reduce_plan(self, problem)
-        return _resolve_atom_to_token_reduce_plan(self, problem)
-
-    def supports(self, problem: AtomToTokenReductionProblem) -> bool:
-        return _domain_fits(problem) & (problem.channels <= MAX_FEATURE_TILES * self.config.block_channels)
-
-    def supports_layout(
-        self,
-        kind: AtomToTokenReductionKind,
-        *,
-        atoms: int,
-        num_tokens: int,
-        width: int,
-    ) -> bool:
-        return _layout_fits(kind, atoms=atoms, num_tokens=num_tokens, width=width)
-
-
-@dataclass(frozen=True, slots=True)
-class BatchedAtomToTokenReductionProblem:
-    r"""``mapping_batch_repeat`` is S when the mapping omits the final sample axis, otherwise one."""
-
-    batch: int
-    mapping_batch: int
-    mapping_batch_repeat: int
-    atoms: int
-    num_tokens: int
-    channels: int
-    dtype: torch.dtype
-    has_atom_mask: bool
-    mask_batch_repeat: int
-
-    def __post_init__(self) -> None:
-        validate_positive_parameters(
-            batch=self.batch,
-            mapping_batch=self.mapping_batch,
-            mapping_batch_repeat=self.mapping_batch_repeat,
-            atoms=self.atoms,
-            num_tokens=self.num_tokens,
-            channels=self.channels,
-            mask_batch_repeat=self.mask_batch_repeat,
-        )
-        if self.mapping_batch * self.mapping_batch_repeat != self.batch:
-            raise ValueError("mapping_batch_repeat must expand mapping_batch exactly to batch")
-        if self.batch % self.mask_batch_repeat:
-            raise ValueError("mask_batch_repeat must divide the flattened batch")
-
-
-@dataclass(frozen=True, slots=True)
-class BatchedAtomToTokenReductionConfig:
+class IndexedTransferConfig:
     block_channels: int = 64
     block_atoms: int = 64
     mask_vjp_block_atoms: int = 16
-    num_warps: int = 2
+    gather_block_atoms: int = 16
+    num_warps: int = 4
 
     def __post_init__(self) -> None:
         for name, value in (
-            ("batched atom-to-token block_channels", self.block_channels),
-            ("batched atom-to-token block_atoms", self.block_atoms),
-            ("batched atom-to-token mask_vjp_block_atoms", self.mask_vjp_block_atoms),
+            ("indexed_transfer block_channels", self.block_channels),
+            ("indexed_transfer block_atoms", self.block_atoms),
+            ("indexed_transfer mask_vjp_block_atoms", self.mask_vjp_block_atoms),
+            ("indexed_transfer gather_block_atoms", self.gather_block_atoms),
         ):
             _require_power_of_two(name, value)
-        if max(self.block_atoms, self.mask_vjp_block_atoms) * self.block_channels > 1 << 20:
-            raise ValueError("batched atom-to-token tile exceeds Triton's block-tensor element limit")
-        _require_num_warps("batched atom-to-token num_warps", self.num_warps)
+        if max(self.block_atoms, self.mask_vjp_block_atoms, self.gather_block_atoms) * self.block_channels > 1 << 20:
+            raise ValueError("indexed_transfer tile exceeds Triton's block-tensor element limit")
+        _require_num_warps("indexed_transfer num_warps", self.num_warps)
 
 
 @dataclass(frozen=True, slots=True)
-class BatchedAtomToTokenReductionPlan:
-    problem: BatchedAtomToTokenReductionProblem
-    segment_grid: tuple[int, int, int]
-    flat_atom_shape: tuple[int, int, int]
-    flat_output_shape: tuple[int, int, int]
-    block_channels: int
-    block_atoms: int
-    mask_vjp_block_atoms: int
-    num_warps: int
+class IndexedTransferRule:
+    config: IndexedTransferConfig
+    min_channels: int = 1
+    min_atoms_per_token: int = 1
+    dtypes: tuple[torch.dtype, ...] | None = None
+    unnormalized_only: bool = False
 
-    def grid_fits(self) -> bool:
-        return _segment_grid_fits(self.segment_grid)
+    def can_implement(self, problem: IndexedTransferProblem) -> bool:
+        if self.dtypes is not None and problem.dtype not in self.dtypes:
+            return False
+        if self.unnormalized_only and problem.normalize:
+            return False
+        return True
+
+    def is_preferred(self, problem: IndexedTransferProblem) -> bool:
+        if not self.can_implement(problem):
+            return False
+        if problem.channels < self.min_channels:
+            return False
+        avg_atoms = max(1, problem.atoms // max(1, problem.tokens))
+        return avg_atoms >= self.min_atoms_per_token
 
 
 @dataclass(frozen=True, slots=True)
-class BatchedAtomToTokenReductionSchedule:
-
-    generic: LaunchProfile[BatchedAtomToTokenReductionProblem, BatchedAtomToTokenReductionConfig]
+class IndexedTransferSchedule:
+    generic: LaunchProfile[IndexedTransferProblem, IndexedTransferConfig]
     target_deltas: tuple[
-        TargetProfile[LaunchProfileDelta[BatchedAtomToTokenReductionProblem, BatchedAtomToTokenReductionConfig]],
+        TargetProfile[LaunchProfileDelta[IndexedTransferProblem, IndexedTransferConfig]],
         ...,
     ] = ()
 
     def resolve(
         self,
-        problem: BatchedAtomToTokenReductionProblem,
+        problem: IndexedTransferProblem,
         *,
         target: TargetDescriptor | None = None,
-    ) -> BatchedAtomToTokenReductionPlan:
-        config = select_launch_config(problem, self.generic, target=target, target_deltas=self.target_deltas)
-        plan = _make_atom_to_token_reduce_batched_plan(problem, config)
-        if not plan.grid_fits():
-            raise ValueError("batched atom-to-token mean has no launchable plan")
-        return plan
+    ) -> IndexedTransferConfig:
+        return select_launch_config(problem, self.generic, target=target, target_deltas=self.target_deltas)
 
-    def supports(self, problem: BatchedAtomToTokenReductionProblem) -> bool:
-        return all(
-            _make_atom_to_token_reduce_batched_plan(problem, config).grid_fits()
-            for config in select_launch_candidates(
-                problem,
-                self.generic,
-                target_deltas=self.target_deltas,
-            )
+    def target_changes_config(self, problem: IndexedTransferProblem) -> bool:
+        return target_delta_changes_config(problem, self.generic, self.target_deltas)
+
+
+@dataclass(frozen=True, slots=True)
+class AssignmentContractProblem:
+    batches: int
+    m: int
+    n: int
+    k: int
+    repeats: int
+    dtype: torch.dtype
+
+    def __post_init__(self) -> None:
+        validate_positive_parameters(
+            batches=self.batches,
+            m=self.m,
+            n=self.n,
+            k=self.k,
+            repeats=self.repeats,
         )
 
-    def target_changes_plan(self, problem: BatchedAtomToTokenReductionProblem) -> bool:
-        return target_delta_changes_config(problem, self.generic, self.target_deltas)
-
 
 @dataclass(frozen=True, slots=True)
-class NestedAtomToTokenReductionProblem:
-    total_atoms: int
-    total_tokens: int
-    sample_size: int
-    channels: int
-    dtype: torch.dtype
-    has_atom_mask: bool
-
-
-@dataclass(frozen=True, slots=True)
-class NestedAtomToTokenReductionConfig:
-
-    block_channels: int = 64
-    block_atoms: int = 64
-    max_block_segments: int = 128
-    mask_block_atoms: int = 16
-    num_warps: int = 2
+class AssignmentContractConfig:
+    block_m: int = 64
+    block_n: int = 64
+    block_k: int = 32
+    num_warps: int = 4
+    num_stages: int = 3
 
     def __post_init__(self) -> None:
         for name, value in (
-            ("nested atom-to-token block_channels", self.block_channels),
-            ("nested atom-to-token block_atoms", self.block_atoms),
-            ("nested atom-to-token max_block_segments", self.max_block_segments),
-            ("nested atom-to-token mask_block_atoms", self.mask_block_atoms),
+            ("assignment_contract block_m", self.block_m),
+            ("assignment_contract block_n", self.block_n),
+            ("assignment_contract block_k", self.block_k),
         ):
             _require_power_of_two(name, value)
-        if self.block_atoms * self.block_channels > 1 << 20:
-            raise ValueError("nested atom-to-token reduction tile exceeds Triton's block-tensor element limit")
-        _require_num_warps("nested atom-to-token num_warps", self.num_warps)
+        _require_num_warps("assignment_contract num_warps", self.num_warps)
+        validate_positive_parameters(num_stages=self.num_stages)
 
 
 @dataclass(frozen=True, slots=True)
-class NestedAtomToTokenReductionPlan:
-    problem: NestedAtomToTokenReductionProblem
-    segment_rows: int
-    segment_tiles: int
-    feature_tiles: int
-    block_channels: int
-    block_atoms: int
-    block_segments: int
-    mask_block_atoms: int
-    num_warps: int
+class AssignmentContractRule:
+    config: AssignmentContractConfig
+    min_m: int = 1
+    max_m: int | None = None
+    min_n: int = 1
+    max_n: int | None = None
+    min_k: int = 1
+    dtypes: tuple[torch.dtype, ...] | None = None
+
+    def can_implement(self, problem: AssignmentContractProblem) -> bool:
+        return self.dtypes is None or problem.dtype in self.dtypes
+
+    def is_preferred(self, problem: AssignmentContractProblem) -> bool:
+        if not self.can_implement(problem):
+            return False
+        if problem.m < self.min_m or (self.max_m is not None and problem.m > self.max_m):
+            return False
+        if problem.n < self.min_n or (self.max_n is not None and problem.n > self.max_n):
+            return False
+        return problem.k >= self.min_k
 
 
 @dataclass(frozen=True, slots=True)
-class NestedAtomToTokenReductionSchedule:
-
-    generic: LaunchProfile[NestedAtomToTokenReductionProblem, NestedAtomToTokenReductionConfig]
+class AssignmentContractSchedule:
+    generic: LaunchProfile[AssignmentContractProblem, AssignmentContractConfig]
     target_deltas: tuple[
-        TargetProfile[LaunchProfileDelta[NestedAtomToTokenReductionProblem, NestedAtomToTokenReductionConfig]],
+        TargetProfile[LaunchProfileDelta[AssignmentContractProblem, AssignmentContractConfig]],
         ...,
     ] = ()
 
     def resolve(
         self,
-        problem: NestedAtomToTokenReductionProblem,
+        problem: AssignmentContractProblem,
         *,
         target: TargetDescriptor | None = None,
-    ) -> NestedAtomToTokenReductionPlan:
-        config = select_launch_config(problem, self.generic, target=target, target_deltas=self.target_deltas)
-        return _make_atom_to_token_reduce_nested_plan(problem, config)
+    ) -> AssignmentContractConfig:
+        return select_launch_config(problem, self.generic, target=target, target_deltas=self.target_deltas)
 
-    def target_changes_plan(self, problem: NestedAtomToTokenReductionProblem) -> bool:
+    def target_changes_config(self, problem: AssignmentContractProblem) -> bool:
         return target_delta_changes_config(problem, self.generic, self.target_deltas)
 
 
-def _segment_grid_fits(grid: tuple[int, int, int]) -> bool:
-    rows, tiles, planes = grid
-    return (rows > 0) & _grid_3d_fits((1, tiles, planes))
-
-
-def _resolve_atom_to_token_reduce_plan(
-    schedule: AtomToTokenReductionSchedule,
-    problem: AtomToTokenReductionProblem,
-) -> AtomToTokenReductionPlan:
-    config = schedule.config
-    if not _domain_fits(problem):
-        raise ValueError("atom-to-token mean has no launchable plan")
-    plan = _make_plan(problem, config)
-    if not plan.grid_fits():
-        raise ValueError("atom-to-token mean has no launchable plan")
-    return plan
-
-
-@lru_cache(maxsize=1024)
-def _cached_atom_to_token_reduce_plan(
-    schedule: AtomToTokenReductionSchedule,
-    problem: AtomToTokenReductionProblem,
-) -> AtomToTokenReductionPlan:
-    return _resolve_atom_to_token_reduce_plan(schedule, problem)
-
-
-def _make_plan(
-    problem: AtomToTokenReductionProblem,
-    config: AtomToTokenReductionConfig,
-) -> AtomToTokenReductionPlan:
-    segment_grid = feature_grid(
-        problem.batch * problem.num_tokens,
-        _ceil_div(problem.channels, config.block_channels),
-    )
-    return AtomToTokenReductionPlan(
-        problem=problem,
-        segment_grid=segment_grid,
-        flat_output_shape=(problem.batch, problem.num_tokens, problem.channels),
-        flat_atom_shape=(problem.batch, problem.atoms, problem.channels),
-        block_channels=_launch_channel_block(problem.channels, config.block_channels),
-        block_atoms=min(config.block_atoms, _next_power_of_two(problem.width)),
-        num_warps=config.num_warps,
-        max_iters=max(1, problem.atoms.bit_length()),
-        accumulate_fp32=problem.dtype in HALF_DTYPES,
-        mask_plan_kind=_MASK_PLAN_KIND[problem.kind],
-    )
-
-
-def _make_atom_to_token_reduce_nested_plan(
-    problem: NestedAtomToTokenReductionProblem,
-    config: NestedAtomToTokenReductionConfig,
-) -> NestedAtomToTokenReductionPlan:
-    segment_rows = problem.total_tokens * problem.sample_size
-    block_segments = min(
-        config.max_block_segments,
-        _next_power_of_two(_ceil_div(problem.total_tokens, max(problem.total_atoms, 1))),
-    )
-    return NestedAtomToTokenReductionPlan(
-        problem=problem,
-        segment_rows=segment_rows,
-        segment_tiles=_ceil_div(segment_rows, block_segments),
-        feature_tiles=_ceil_div(problem.channels, config.block_channels),
-        block_channels=_launch_channel_block(problem.channels, config.block_channels),
-        block_atoms=config.block_atoms,
-        block_segments=block_segments,
-        mask_block_atoms=config.mask_block_atoms,
-        num_warps=config.num_warps,
-    )
-
-
-def _make_atom_to_token_reduce_batched_plan(
-    problem: BatchedAtomToTokenReductionProblem,
-    config: BatchedAtomToTokenReductionConfig,
-) -> BatchedAtomToTokenReductionPlan:
-    return BatchedAtomToTokenReductionPlan(
-        problem=problem,
-        segment_grid=feature_grid(
-            problem.batch * problem.num_tokens,
-            _ceil_div(problem.channels, config.block_channels),
-        ),
-        flat_atom_shape=(problem.batch, problem.atoms, problem.channels),
-        flat_output_shape=(problem.batch, problem.num_tokens, problem.channels),
-        block_channels=_launch_channel_block(problem.channels, config.block_channels),
-        block_atoms=min(config.block_atoms, _next_power_of_two(_ceil_div(problem.atoms, problem.num_tokens))),
-        mask_vjp_block_atoms=config.mask_vjp_block_atoms,
-        num_warps=config.num_warps,
-    )
-
-
-def _domain_fits(problem: AtomToTokenReductionProblem) -> bool:
-    return _layout_fits(
-        problem.kind,
-        atoms=problem.atoms,
-        num_tokens=problem.num_tokens,
-        width=problem.width,
-    )
-
-
-def _layout_fits(
-    kind: AtomToTokenReductionKind,
-    *,
-    atoms: int,
-    num_tokens: int,
-    width: int,
-) -> bool:
-    if kind == "regular":
-        return (atoms == num_tokens * width) & (width > 0)
-    return width > 0
-
-
-def _launch_channel_block(channels: int, capacity: int) -> int:
+def launch_channel_block(channels: int, capacity: int) -> int:
     if torch.compiler.is_compiling() or isinstance(channels, torch.SymInt):
         return capacity
-    return min(capacity, _next_power_of_two(channels))
+    return min(capacity, max(16, _next_power_of_two(max(1, channels))))
