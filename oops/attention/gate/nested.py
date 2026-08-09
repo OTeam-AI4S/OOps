@@ -30,6 +30,7 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 
 from oops.runtime import (
+    STANDARD_FLOAT_DTYPES,
     cuda_device_context,
     functorch_transforms_active,
     is_compiling,
@@ -38,13 +39,20 @@ from oops.runtime import (
 )
 from oops.runtime.capture import copy_captured_metadata, copy_cpu_geometry_to_cuda
 
-from .composed import (
-    _check_gate_projection_weights,
-    _empty_gate_projection,
-    _gate_attention_values,
-    _use_empty_gate_projection,
+from .dense import _check_gate_projection_weights
+from .native import (
+    native_align_packed_rows,
+    native_empty_gate_projection,
+    native_gate_attention_values,
+    use_native_empty_gate_projection,
 )
 from .packed import _unpack_gate_features, _wrap_nested_gate_output
+from .triton import (
+    can_use_triton_gate,
+    triton_gate_attention_output,
+    triton_permute_packed_rows,
+    try_resolve_gate_cuda_dtype,
+)
 
 
 def _gate_attention_output_nested(
@@ -58,8 +66,12 @@ def _gate_attention_output_nested(
     if gate_weight.dim() != 2 or output_weight.dim() != 2:
         raise ValueError("gate_weight and output_weight must be rank-2 matrices")
     parameters = gate_weight, output_weight, gate_bias, output_bias
-    empty_projection = statically_known_true(output_weight.shape[0] == 0) and _use_empty_gate_projection(
-        attention.values(), single.values(), *parameters
+    raw_operands = (attention.values(), single.values(), *parameters)
+    proj_dtype = try_resolve_gate_cuda_dtype(*raw_operands) if can_use_triton_gate(*raw_operands) else None
+    empty_projection = (
+        proj_dtype is None
+        and statically_known_true(output_weight.shape[0] == 0)
+        and use_native_empty_gate_projection(*raw_operands)
     )
     attention_values, single_values, domain, channel_dim, repacked, flat_features = _canonicalize_nested_gate_attention(
         attention,
@@ -73,13 +85,23 @@ def _gate_attention_output_nested(
     num_heads, head_size = attention_values.shape[-2:]
     _check_gate_projection_weights(*parameters, num_heads, head_size, single_values.shape[-1])
     require_same_device("gate_attention_output", attention_values, single_values, *parameters)
-    if empty_projection:
-        output = _empty_gate_projection(attention.values(), single.values(), *parameters, (*domain, 0))
+    if proj_dtype is not None:
+        output = triton_gate_attention_output(
+            attention_values.transpose(-3, -2),
+            single_values,
+            gate_weight,
+            output_weight,
+            gate_bias,
+            output_bias,
+            proj_dtype=proj_dtype,
+        )
+    elif empty_projection:
+        output = native_empty_gate_projection(attention.values(), single.values(), *parameters, (*domain, 0))
     else:
         if statically_known_true(gate_weight.shape[0] == 0):
             # The empty feature domain has no layout permutation to differentiate.
             attention_values = attention.values()
-        output = _gate_attention_values(attention_values, single_values, *parameters, flat_features=flat_features)
+        output = native_gate_attention_values(attention_values, single_values, *parameters, flat_features=flat_features)
     return _wrap_nested_gate_output(
         single, output.reshape(*domain, output.shape[-1]).movedim(-1, channel_dim), repacked
     )
@@ -190,17 +212,11 @@ def _align_packed_rows(
 ) -> Tensor:
     rows = attention.flatten(0, -3)
     sizes = _row_sizes(single, rows.device)[:, :-1]
-    ends = sizes.prod(dim=1).cumsum(dim=0)
-    offsets = torch.cat((ends.new_zeros((1,)), ends))
-    positions = torch.arange(rows.shape[0], device=rows.device, dtype=torch.int64)
-    owners = torch.searchsorted(ends, positions, right=True)
-    local = positions - offsets[owners]
-    extents = sizes.index_select(0, owners)
-    coordinates = [local] * len(target_order)
-    for axis in reversed(target_order):
-        coordinates[axis] = local % extents[:, axis]
-        local = local // extents[:, axis]
-    source = torch.zeros_like(positions)
-    for axis in source_order:
-        source = source * extents[:, axis] + coordinates[axis]
-    return rows.index_select(0, offsets[owners] + source)
+    if (
+        rows.is_cuda
+        and rows.layout is torch.strided
+        and rows.dtype in STANDARD_FLOAT_DTYPES
+        and can_use_triton_gate(rows)
+    ):
+        return triton_permute_packed_rows(rows, sizes, source_order, target_order)
+    return native_align_packed_rows(rows, sizes, source_order, target_order)

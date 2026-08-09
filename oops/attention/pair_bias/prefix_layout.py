@@ -36,11 +36,11 @@ from oops.runtime import (
     flatten_cuda_operand,
     functorch_transforms_active,
     is_compiling,
-    is_external_fake,
+    is_tracing,
     require_shape,
 )
 
-from .packed import _cached_pair_bias_metadata, _metadata_cache_key
+from .packed import _cached_pair_bias_metadata, _metadata_cache_key, _shape_only_attention_view
 
 
 def _validate_prefixed_dense_attention(
@@ -83,9 +83,18 @@ def _prepare_prefixed_dense_attention(
     value: Tensor,
     mask: Tensor | None,
     pair_bias: Tensor | None,
+    *,
+    prepare_values: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]:
     mask_kind, mask_has_heads = _validate_prefixed_dense_attention(query, key, mask, pair_bias)
     batch_prefix = query.shape[:-4]
+    if not prepare_values:
+        query, key, value = (
+            _shape_only_attention_view(query),
+            _shape_only_attention_view(key),
+            _shape_only_attention_view(value),
+        )
+        pair_bias = None if pair_bias is None else _shape_only_attention_view(pair_bias)
     grouped_query = flatten_cuda_operand(query, 0, -5)
     grouped_key = grouped_query if key is query else flatten_cuda_operand(key, 0, -5)
     if value is query:
@@ -117,7 +126,7 @@ class PrefixedAttentionOperand(NamedTuple):
 
 
 def _flatten_attention_groups(
-    tensor: NestedTensor, group_order: tuple[int, ...], ragged_groups: bool
+    tensor: NestedTensor, group_order: tuple[int, ...], ragged_groups: bool, *, prepare_values: bool = True
 ) -> PrefixedAttentionOperand:
     group_rank = tensor.ndim - 4
     ragged = tensor.ragged_dims
@@ -131,7 +140,10 @@ def _flatten_attention_groups(
     static = order[len(ragged) :]
     tail = tuple(axis for axis in range(group_rank, len(order)) if all(axis != dim for dim in ragged))
     axes = (0, *(static.index(axis) + 1 for axis in (*group_order, *tail)))
-    values = tensor.values().permute(axes)
+    values = tensor.values()
+    if not prepare_values:
+        values = _shape_only_attention_view(values)
+    values = values.permute(axes)
     shape = tuple(values.shape)
     flat = flatten_cuda_operand(values, 1, len(group_order))
     offsets = tensor.packed_offsets(dtype=torch.int64)
@@ -141,9 +153,64 @@ def _flatten_attention_groups(
     if flattened_static_tokens:
         offsets = offsets * flat.shape[-2]
         flat = flatten_cuda_operand(flat.movedim(-2, 1), 0, 1)
-    layout = int(ragged_groups and ragged[0] == token_axis)
+    layout = int(ragged_groups and len(ragged) > 0 and ragged[0] == token_axis)
     restore = tuple(axes.index(axis) for axis in range(len(axes)))
     return PrefixedAttentionOperand(flat, offsets, shape, restore, layout, flattened_static_tokens)
+
+
+def _prefixed_mask_layout(
+    query: NestedTensor,
+    key: NestedTensor,
+    mask: NestedTensor | None,
+    group_order: tuple[int, ...],
+    groups: int,
+    ragged_groups: bool,
+) -> tuple[Tensor, Tensor, int] | None:
+    if mask is None or mask.ndim <= 3:
+        return None
+    tail_rank = mask.ndim - query.ndim + 3
+    if not 1 <= tail_rank <= 3:
+        raise ValueError("pair_bias_attention prefixed mask must have key, pair, or per-head pair axes")
+    values = mask.values()
+    table = _attention_operand_layout(query, key, mask, values, group_order, groups, False, ragged_groups)
+    return values, table, MASK_KEY if tail_rank == 1 else MASK_PAIR
+
+
+def _prefixed_bias_layout(
+    query: NestedTensor,
+    key: NestedTensor,
+    bias: NestedTensor | None,
+    group_order: tuple[int, ...],
+    groups: int,
+    ragged_groups: bool,
+    *,
+    prepare_values: bool = True,
+) -> tuple[Tensor, Tensor] | None:
+    if bias is None or bias.ndim == 4:
+        return None
+    if not 4 <= bias.ndim <= query.ndim:
+        raise ValueError("pair_bias_attention prefixed bias must have group, head, query, and key axes")
+    values = bias.values()
+    if not prepare_values:
+        values = _shape_only_attention_view(values)
+    elif values.is_cuda and is_tracing(values):
+        if not is_contiguous(values, false_if_dde=True):
+            values = copy_cuda_operand(values, values.dtype)
+    else:
+        values = values.contiguous()
+    table = _attention_operand_layout(query, key, bias, values, group_order, groups, True, ragged_groups)
+    return values.reshape(-1, 1, 1), table
+
+
+def _restore_attention_groups(
+    reference: NestedTensor, output: Tensor, layout: PrefixedAttentionOperand
+) -> NestedTensor:
+    shape = layout.packed_shape
+    if layout.flattened_static_tokens:
+        output = output.reshape(shape[0], shape[-2], *shape[1:-2], shape[-1]).movedim(1, -2)
+    else:
+        output = output.reshape(shape)
+    return reference.packed_like(output.permute(layout.restore_axes))
 
 
 @torch.library.custom_op(
@@ -277,46 +344,6 @@ def _descriptor_width(groups: int, group_rank: int, bias: bool, ragged_groups: b
     return 9 + 2 * groups if bias else 5 + groups
 
 
-def _prefixed_mask_layout(
-    query: NestedTensor,
-    key: NestedTensor,
-    mask: NestedTensor | None,
-    group_order: tuple[int, ...],
-    groups: int,
-    ragged_groups: bool,
-) -> tuple[Tensor, Tensor, int] | None:
-    if mask is None or mask.ndim <= 3:
-        return None
-    tail_rank = mask.ndim - query.ndim + 3
-    if not 1 <= tail_rank <= 3:
-        raise ValueError("pair_bias_attention prefixed mask must have key, pair, or per-head pair axes")
-    values = mask.values()
-    table = _attention_operand_layout(query, key, mask, values, group_order, groups, False, ragged_groups)
-    return values, table, MASK_KEY if tail_rank == 1 else MASK_PAIR
-
-
-def _prefixed_bias_layout(
-    query: NestedTensor,
-    key: NestedTensor,
-    bias: NestedTensor | None,
-    group_order: tuple[int, ...],
-    groups: int,
-    ragged_groups: bool,
-) -> tuple[Tensor, Tensor] | None:
-    if bias is None or bias.ndim == 4:
-        return None
-    if not 4 <= bias.ndim <= query.ndim:
-        raise ValueError("pair_bias_attention prefixed bias must have group, head, query, and key axes")
-    values = bias.values()
-    if values.is_cuda and (is_compiling() or is_external_fake(values)):
-        if not is_contiguous(values, false_if_dde=True):
-            values = copy_cuda_operand(values, values.dtype)
-    else:
-        values = values.contiguous()
-    table = _attention_operand_layout(query, key, bias, values, group_order, groups, True, ragged_groups)
-    return values.reshape(-1, 1, 1), table
-
-
 def _attention_operand_layout(
     query: NestedTensor,
     key: NestedTensor,
@@ -356,14 +383,3 @@ def _attention_operand_layout(
         if metadata_key is not None:
             return _cached_pair_bias_metadata(_prefixed_operand_layout, metadata_key, extra)
     return _prefixed_operand_layout(*inputs, *extra)
-
-
-def _restore_attention_groups(
-    reference: NestedTensor, output: Tensor, layout: PrefixedAttentionOperand
-) -> NestedTensor:
-    shape = layout.packed_shape
-    if layout.flattened_static_tokens:
-        output = output.reshape(shape[0], shape[-2], *shape[1:-2], shape[-1]).movedim(1, -2)
-    else:
-        output = output.reshape(shape)
-    return reference.packed_like(output.permute(layout.restore_axes))

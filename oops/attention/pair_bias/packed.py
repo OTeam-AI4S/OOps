@@ -31,13 +31,26 @@ from torch import Tensor
 from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 
 from oops.attention.flash import MASK_KEY, MASK_NONE, MASK_PAIR
-from oops.runtime import cuda_device_context, flatten_cuda_operand, functorch_transforms_active, is_compiling
+from oops.runtime import (
+    cuda_device_context,
+    flatten_cuda_operand,
+    functorch_transforms_active,
+    is_compiling,
+    require_strided,
+)
 from oops.runtime.capture import copy_captured_metadata
 from oops.runtime.nested import rectangular_packed_values, rectangular_values
 
 
-def _rectangular_attention_values(tensor: NestedTensor) -> tuple[Tensor, bool, Tensor]:
+def _shape_only_attention_view(value: Tensor) -> Tensor:
+    require_strided("pair_bias_attention", value)
+    return value.detach().as_strided(value.shape, (0,) * value.ndim)
+
+
+def _rectangular_attention_values(tensor: NestedTensor, *, prepare_values: bool) -> tuple[Tensor, bool, Tensor]:
     logical = rectangular_values(tensor)
+    if not prepare_values:
+        logical = _shape_only_attention_view(logical)
     implicit_group = logical.ndim == 4
     if implicit_group:
         logical = logical.unsqueeze(1)
@@ -55,6 +68,154 @@ def _wrap_rectangular_attention_values(reference: NestedTensor, values: Tensor) 
         batch, groups, heads, tokens, channels = shape
         logical = values.reshape(batch, tokens, groups, heads, channels).permute(0, 2, 3, 1, 4)
     return reference.packed_like(rectangular_packed_values(reference, logical))
+
+
+def _nested_attention_metadata(
+    query_offsets: Tensor,
+    query_total_tokens: int,
+    key_offsets: Tensor,
+    key_total_tokens: int,
+    value_offsets: Tensor,
+    value_total_tokens: int,
+    num_groups: int,
+    mask_rows: Tensor | None,
+    mask_inner: Tensor | None,
+    mask_packed: Tensor | None,
+    mask_kind: int,
+    mask_total_cells: int,
+    mask_groups: int,
+) -> Tensor:
+    inputs = (
+        query_offsets,
+        query_total_tokens,
+        key_offsets,
+        key_total_tokens,
+        value_offsets,
+        value_total_tokens,
+        num_groups,
+        mask_rows,
+        mask_inner,
+        mask_packed,
+        mask_kind,
+        mask_total_cells,
+        mask_groups,
+    )
+    if is_compiling() or is_in_torch_dispatch_mode() or functorch_transforms_active():
+        return _canonicalize_nested_pair_bias_attention_metadata(*inputs)
+    if all(value is None or type(value) is int or type(value) is Tensor for value in inputs):
+        key = _metadata_cache_key(inputs)
+        if key is not None:
+            return _cached_pair_bias_metadata(_validate_nested_pair_bias_attention_metadata, key)
+        return _validate_nested_pair_bias_attention_metadata(*inputs)
+    return _canonicalize_nested_pair_bias_attention_metadata(*inputs)
+
+
+def _grouped_attention_metadata(
+    query_sizes: Tensor,
+    query_offsets: Tensor,
+    query_total_tokens: int,
+    key_sizes: Tensor,
+    key_offsets: Tensor,
+    key_total_tokens: int,
+    value_sizes: Tensor,
+    value_offsets: Tensor,
+    value_total_tokens: int,
+    num_heads: int,
+    mask_rows: Tensor | None,
+    mask_inner: Tensor | None,
+    mask_packed: Tensor | None,
+    mask_kind: int,
+    mask_total_cells: int,
+    mask_groups: int,
+    packed_layout: int,
+    prefix_groups: int | None,
+) -> Tensor:
+    inputs = (
+        query_sizes,
+        query_offsets,
+        query_total_tokens,
+        key_sizes,
+        key_offsets,
+        key_total_tokens,
+        value_sizes,
+        value_offsets,
+        value_total_tokens,
+        num_heads,
+        mask_rows,
+        mask_inner,
+        mask_packed,
+        mask_kind,
+        mask_total_cells,
+        mask_groups,
+        packed_layout,
+        prefix_groups,
+    )
+    if is_compiling() or is_in_torch_dispatch_mode() or functorch_transforms_active():
+        return _canonicalize_grouped_pair_bias_attention_metadata(*inputs)
+    key = _metadata_cache_key(inputs)
+    if key is not None:
+        return _cached_pair_bias_metadata(_canonicalize_grouped_pair_bias_attention_metadata, key)
+    return _canonicalize_grouped_pair_bias_attention_metadata(*inputs)
+
+
+def _pair_bias_attention_sample_table(table: Tensor, device: torch.device) -> Tensor:
+    if is_compiling() and table.device.type == "cpu" and device.type == "cuda":
+        return _pair_bias_sample_table_device(table, device)
+    if (
+        is_compiling()
+        or type(table) is not Tensor
+        or is_in_torch_dispatch_mode()
+        or functorch_transforms_active()
+        or device.type != "cuda"
+    ):
+        return table.to(device=device)
+    return _materialize_pair_bias_sample_table(table, device)
+
+
+def _pair_bias_attention_sample_tables(
+    query: tuple[Tensor, NestedTensor | None],
+    key: tuple[Tensor, NestedTensor | None],
+    mask: tuple[Tensor, NestedTensor | None] | None,
+    bias: tuple[Tensor, NestedTensor | None] | None,
+    device: torch.device,
+    *,
+    prepare_values: bool,
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
+    if not prepare_values:
+        return query[0], key[0], None if mask is None else mask[0], None if bias is None else bias[0]
+    compiling = is_compiling()
+    tables = [entry[0] for entry in (query, key, mask, bias) if entry is not None]
+    materialize: Callable[[Tensor, torch.device], Tensor] | None = None
+    if compiling and device.type == "cuda" and all(table.device.type == "cpu" for table in tables):
+        materialize = _pair_bias_sample_table_device
+    elif (
+        not compiling
+        and device.type == "cuda"
+        and not is_in_torch_dispatch_mode()
+        and not functorch_transforms_active()
+        and all(type(table) is Tensor for table in tables)
+    ):
+        with cuda_device_context(device):
+            if torch.cuda.is_current_stream_capturing():
+                materialize = copy_captured_metadata
+    if materialize is not None:
+        flat = materialize(torch.cat([table.reshape(-1) for table in tables]), device)
+        chunks = flat.split([table.numel() for table in tables])
+        packed = iter(chunk.reshape(table.shape) for chunk, table in zip(chunks, tables, strict=True))
+        return (
+            next(packed),
+            next(packed),
+            next(packed) if mask else None,
+            next(packed) if bias else None,
+        )
+
+    def transfer(entry: tuple[Tensor, NestedTensor | None]) -> Tensor:
+        table, reference = entry
+        if reference is not None and not compiling:
+            return reference.packed_offsets(device=device, dtype=torch.int64)
+        return _pair_bias_attention_sample_table(table, device)
+
+    return transfer(query), transfer(key), transfer(mask) if mask else None, transfer(bias) if bias else None
 
 
 def _validate_token_offsets(
@@ -145,7 +306,6 @@ def _canonicalize_nested_pair_bias_attention_metadata(
     mask_total_cells: int,
     mask_groups: int,
 ) -> Tensor:
-
     return _validate_nested_pair_bias_attention_metadata(
         query_offsets,
         query_total_tokens,
@@ -178,7 +338,6 @@ def _validate_nested_pair_bias_attention_metadata(
     mask_total_cells: int,
     mask_groups: int,
 ) -> Tensor:
-
     query_sizes = _validate_token_offsets("query", query_offsets, query_total_tokens)
     key_sizes = _validate_token_offsets("key", key_offsets, key_total_tokens)
     _validate_token_offsets("value", value_offsets, value_total_tokens)
@@ -259,95 +418,6 @@ def _canonicalize_nested_pair_bias_attention_metadata_fake(
         mask_groups,
     )
     return torch.empty((), device=query_offsets.device, dtype=torch.bool)
-
-
-def _nested_attention_metadata(
-    query_offsets: Tensor,
-    query_total_tokens: int,
-    key_offsets: Tensor,
-    key_total_tokens: int,
-    value_offsets: Tensor,
-    value_total_tokens: int,
-    num_groups: int,
-    mask_rows: Tensor | None,
-    mask_inner: Tensor | None,
-    mask_packed: Tensor | None,
-    mask_kind: int,
-    mask_total_cells: int,
-    mask_groups: int,
-) -> Tensor:
-
-    inputs = (
-        query_offsets,
-        query_total_tokens,
-        key_offsets,
-        key_total_tokens,
-        value_offsets,
-        value_total_tokens,
-        num_groups,
-        mask_rows,
-        mask_inner,
-        mask_packed,
-        mask_kind,
-        mask_total_cells,
-        mask_groups,
-    )
-    if is_compiling() or is_in_torch_dispatch_mode() or functorch_transforms_active():
-        return _canonicalize_nested_pair_bias_attention_metadata(*inputs)
-    if all(value is None or type(value) is int or type(value) is Tensor for value in inputs):
-        key = _metadata_cache_key(inputs)
-        if key is not None:
-            return _cached_pair_bias_metadata(_validate_nested_pair_bias_attention_metadata, key)
-        return _validate_nested_pair_bias_attention_metadata(*inputs)
-    return _canonicalize_nested_pair_bias_attention_metadata(*inputs)
-
-
-def _grouped_attention_metadata(
-    query_sizes: Tensor,
-    query_offsets: Tensor,
-    query_total_tokens: int,
-    key_sizes: Tensor,
-    key_offsets: Tensor,
-    key_total_tokens: int,
-    value_sizes: Tensor,
-    value_offsets: Tensor,
-    value_total_tokens: int,
-    num_heads: int,
-    mask_rows: Tensor | None,
-    mask_inner: Tensor | None,
-    mask_packed: Tensor | None,
-    mask_kind: int,
-    mask_total_cells: int,
-    mask_groups: int,
-    packed_layout: int,
-    prefix_groups: int | None,
-) -> Tensor:
-    inputs = (
-        query_sizes,
-        query_offsets,
-        query_total_tokens,
-        key_sizes,
-        key_offsets,
-        key_total_tokens,
-        value_sizes,
-        value_offsets,
-        value_total_tokens,
-        num_heads,
-        mask_rows,
-        mask_inner,
-        mask_packed,
-        mask_kind,
-        mask_total_cells,
-        mask_groups,
-        packed_layout,
-        prefix_groups,
-    )
-    if is_compiling() or is_in_torch_dispatch_mode() or functorch_transforms_active():
-        return _canonicalize_grouped_pair_bias_attention_metadata(*inputs)
-    key = _metadata_cache_key(inputs)
-    if key is not None:
-        return _cached_pair_bias_metadata(_canonicalize_grouped_pair_bias_attention_metadata, key)
-    return _canonicalize_grouped_pair_bias_attention_metadata(*inputs)
 
 
 def _metadata_cache_key(inputs: tuple[Any, ...], *, output_elements: int = 0) -> tuple[Any, ...] | None:
@@ -518,62 +588,6 @@ def _pair_bias_sample_table_device(table: Tensor, device: torch.device) -> Tenso
 @_pair_bias_sample_table_device.register_fake
 def _pair_bias_sample_table_device_fake(table: Tensor, device: torch.device) -> Tensor:
     return table.new_empty(table.shape, device=device)
-
-
-def _pair_bias_attention_sample_table(table: Tensor, device: torch.device) -> Tensor:
-    if is_compiling() and table.device.type == "cpu" and device.type == "cuda":
-        return _pair_bias_sample_table_device(table, device)
-    if (
-        is_compiling()
-        or type(table) is not Tensor
-        or is_in_torch_dispatch_mode()
-        or functorch_transforms_active()
-        or device.type != "cuda"
-    ):
-        return table.to(device=device)
-    return _materialize_pair_bias_sample_table(table, device)
-
-
-def _pair_bias_attention_sample_tables(
-    query: tuple[Tensor, NestedTensor | None],
-    key: tuple[Tensor, NestedTensor | None],
-    mask: tuple[Tensor, NestedTensor | None] | None,
-    bias: tuple[Tensor, NestedTensor | None] | None,
-    device: torch.device,
-) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
-    compiling = is_compiling()
-    tables = [entry[0] for entry in (query, key, mask, bias) if entry is not None]
-    materialize: Callable[[Tensor, torch.device], Tensor] | None = None
-    if compiling and device.type == "cuda" and all(table.device.type == "cpu" for table in tables):
-        materialize = _pair_bias_sample_table_device
-    elif (
-        not compiling
-        and device.type == "cuda"
-        and not is_in_torch_dispatch_mode()
-        and not functorch_transforms_active()
-        and all(type(table) is Tensor for table in tables)
-    ):
-        with cuda_device_context(device):
-            if torch.cuda.is_current_stream_capturing():
-                materialize = copy_captured_metadata
-    if materialize is not None:
-        flat = materialize(torch.cat([table.reshape(-1) for table in tables]), device)
-        chunks = flat.split([table.numel() for table in tables])
-        packed = iter(chunk.reshape(table.shape) for chunk, table in zip(chunks, tables, strict=True))
-        return (
-            next(packed),
-            next(packed),
-            next(packed) if mask else None,
-            next(packed) if bias else None,
-        )
-
-    def transfer(entry: tuple[Tensor, NestedTensor | None]) -> Tensor:
-        table, reference = entry
-        if reference is not None and not compiling:
-            return reference.packed_offsets(device=device, dtype=torch.int64)
-        return _pair_bias_attention_sample_table(table, device)
-
-    return transfer(query), transfer(key), transfer(mask) if mask else None, transfer(bias) if bias else None
 
 
 def _materialize_pair_bias_sample_table(table: Tensor, device: torch.device) -> Tensor:

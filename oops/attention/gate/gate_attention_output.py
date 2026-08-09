@@ -27,7 +27,7 @@ from torch import Tensor
 
 from oops.runtime import require_same_device
 
-from .composed import _gate_attention_output_dense, check_gate_output, dense_projection_jvp
+from .dense import _gate_attention_output_dense, check_gate_output, dense_projection_jvp
 from .forward_ad import (
     compile_gate_jvp,
     compiling_gate_jvp,
@@ -79,14 +79,15 @@ def gate_attention_output(
 
     Notes:
         The equation is ``linear(sigmoid(linear(single, gate_weight, gate_bias)) *
-        attention_flat, output_weight, output_bias)``. Gate logits and sigmoid values retain the
-        rounding boundaries of the corresponding PyTorch operations. CUDA FP32
-        projection follows the effective scoped matmul precision; IEEE precision
-        does not promise bitwise agreement with the PyTorch composition.
+        attention_flat, output_weight, output_bias)``. CUDA uses fused Triton kernels
+        for strided ``float16``, ``bfloat16``, and ``float32`` operands (matching
+        outside CUDA autocast) during first-order reverse-mode and forward-mode AD,
+        following the effective Triton matmul precision policy.
 
-        CPU, other dtypes, mixed-dtype multiplication, higher-order reverse mode,
-        and forward-mode AD are supported. Nested operands must share a prefix
-        and query length in each element.
+        CPU, other dtypes (such as ``float64`` and complex), mixed-dtype
+        multiplication, and higher-order reverse-mode AD use the native PyTorch
+        projection path. Nested operands must share a prefix and query length in
+        each element.
 
         Full-graph compilation supports dense and nested inputs with dynamic
         prefix and query lengths.

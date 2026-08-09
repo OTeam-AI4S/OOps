@@ -27,7 +27,12 @@ from oops.core import TargetDescriptor
 from oops.runtime import shared_memory_budget, unsupported
 
 from .profiles import SCHEDULES, requires_tf32_rounding
-from .schedule import GateProjectionConfig, GateProjectionProblem, _gate_launch_grid
+from .schedule import (
+    GateLinearProblem,
+    GatePhaseProfile,
+    GateProjectionConfig,
+    GateProjectionProblem,
+)
 
 
 @lru_cache(maxsize=256)
@@ -39,23 +44,18 @@ def _projection_config(problem: GateProjectionProblem, target: TargetDescriptor)
     return fitted
 
 
-def _launch_target_projection(
-    entry,
-    problem: GateProjectionProblem,
-    config: GateProjectionConfig,
+@lru_cache(maxsize=256)
+def _linear_config(
+    profile: GatePhaseProfile[GateLinearProblem, GateProjectionConfig],
+    problem: GateLinearProblem,
     target: TargetDescriptor,
-    *operands,
-    round_attention: bool = False,
-) -> None:
-    grid, flat_grid = _gate_launch_grid(config.grid(problem.rows, problem.gate_channels), config.prefer_flat_grid)
-    entry.run(
-        *operands,
-        input_precision=problem.input_precision,
-        round_tf32=problem.input_precision == "tf32" and requires_tf32_rounding(target),
-        flat_grid=flat_grid,
-        round_attention=round_attention,
-        num_warps=config.num_warps,
-        num_stages=config.num_stages,
-        grid=grid,
-        warmup=False,
-    )
+) -> GateProjectionConfig:
+    config = profile.select(problem, target)
+    fitted = config.fit_linear(problem, shared_memory_budget(target))
+    if fitted is None:
+        raise unsupported("gate_attention_output", "requires enough shared memory for one linear tile")
+    return fitted
+
+
+def _should_round_tf32(precision: str, target: TargetDescriptor) -> bool:
+    return precision == "tf32" and requires_tf32_rounding(target)

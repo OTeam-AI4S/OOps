@@ -30,6 +30,37 @@ from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 
 from oops.runtime import functorch_transforms_active, is_compiling
 
+from .packed import _shape_only_attention_view
+
+
+def _canonical_nested_pair_bias(
+    query: NestedTensor, key: NestedTensor, bias: NestedTensor, *, prepare_values: bool = True
+) -> tuple[Tensor, Tensor | None]:
+    if bias.dim() not in (4, 5):
+        raise ValueError("pair_bias_attention nested bias must have (H, Q, K) or (S, H, Q, K) elements")
+    packed_values = bias.values()
+    stored_values = packed_values.numel()
+    inputs = query.element_sizes(), key.element_sizes(), bias.element_sizes(), bias.packed_offsets(dtype=torch.int64)
+    order, ragged_rank = bias.packed_dim_order, len(bias.ragged_dims)
+    eager_layout = (
+        not is_compiling()
+        and not is_in_torch_dispatch_mode()
+        and not functorch_transforms_active()
+        and all(type(tensor) is Tensor and tensor.device.type == "cpu" for tensor in inputs)
+        and type(stored_values) is int
+    )
+    if eager_layout and sum(tensor.numel() for tensor in inputs) <= 8192:
+        metadata = tuple((tuple(tensor.shape), tuple(tensor.reshape(-1).tolist())) for tensor in inputs)
+        layout, full_pair = _cached_nested_pair_bias_layout(metadata, stored_values, order, ragged_rank)
+    else:
+        layout = _nested_pair_bias_layout(*inputs, stored_values, list(order), ragged_rank)
+        full_pair = eager_layout and bool(layout[-1, 0])
+    if full_pair and (order, ragged_rank) in (((1, 2, 0), 2), ((2, 3, 0, 1), 2)):
+        return (packed_values.unsqueeze(1) if len(order) == 3 else packed_values), None
+    if not prepare_values:
+        packed_values = _shape_only_attention_view(packed_values)
+    return packed_values.reshape(-1, 1, 1), layout
+
 
 @torch.library.custom_op(
     "oops::_nested_pair_bias_layout",
@@ -90,30 +121,3 @@ def _cached_nested_pair_bias_layout(metadata, stored_values, order, ragged_rank)
     inputs = [torch.tensor(values, dtype=torch.int64, device="cpu").reshape(shape) for shape, values in metadata]
     layout = _nested_pair_bias_layout(*inputs, stored_values, list(order), ragged_rank)
     return layout, bool(layout[-1, 0])
-
-
-def _canonical_nested_pair_bias(
-    query: NestedTensor, key: NestedTensor, bias: NestedTensor
-) -> tuple[Tensor, Tensor | None]:
-    if bias.dim() not in (4, 5):
-        raise ValueError("pair_bias_attention nested bias must have (H, Q, K) or (S, H, Q, K) elements")
-    packed_values = bias.values()
-    stored_values = packed_values.numel()
-    inputs = query.element_sizes(), key.element_sizes(), bias.element_sizes(), bias.packed_offsets(dtype=torch.int64)
-    order, ragged_rank = bias.packed_dim_order, len(bias.ragged_dims)
-    eager_layout = (
-        not is_compiling()
-        and not is_in_torch_dispatch_mode()
-        and not functorch_transforms_active()
-        and all(type(tensor) is Tensor and tensor.device.type == "cpu" for tensor in inputs)
-        and type(stored_values) is int
-    )
-    if eager_layout and sum(tensor.numel() for tensor in inputs) <= 8192:
-        metadata = tuple((tuple(tensor.shape), tuple(tensor.reshape(-1).tolist())) for tensor in inputs)
-        layout, full_pair = _cached_nested_pair_bias_layout(metadata, stored_values, order, ragged_rank)
-    else:
-        layout = _nested_pair_bias_layout(*inputs, stored_values, list(order), ragged_rank)
-        full_pair = eager_layout and bool(layout[-1, 0])
-    if full_pair and (order, ragged_rank) in (((1, 2, 0), 2), ((2, 3, 0, 1), 2)):
-        return (packed_values.unsqueeze(1) if len(order) == 3 else packed_values), None
-    return packed_values.reshape(-1, 1, 1), layout

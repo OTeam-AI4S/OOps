@@ -25,16 +25,17 @@ from dataclasses import replace
 
 import torch
 from torch import Tensor
-from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 
 from oops.runtime import (
+    MetadataCache,
     cuda_device_context,
-    functorch_transforms_active,
     is_compiling,
     is_external_fake,
+    is_tracing,
     matmul_precision,
 )
 from oops.runtime import needs_grad as tensors_need_grad
+from oops.runtime import plain_tensor_call
 
 from ...flash.triton import (
     AttentionAdmissionKey,
@@ -58,17 +59,84 @@ from ...flash.triton import (
 from ...flash.triton.problem import attention_score_result
 from .generic import (
     _PAIR_BIAS_BACKEND,
-    _PAIR_BIAS_FLOAT32_DOT,
-    _SEGMENTED_PAIR_BIAS_FLOAT32_DOT,
     _pair_bias_attention_forward_launchable,
     _run_segmented_pair_bias_attention_backward,
     _run_segmented_pair_bias_attention_forward,
 )
 
-_PAIR_BIAS_EAGER_ADMISSION: tuple[AttentionAdmissionKey, PreparedAttention] | None = None
+_PAIR_BIAS_EAGER_ADMISSIONS: MetadataCache[AttentionAdmissionKey, PreparedAttention] = MetadataCache()
 
 
-_PAIR_BIAS_EAGER_ADMISSIONS: dict[AttentionAdmissionKey, PreparedAttention] = {}
+def supports_pair_bias_attention(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    mask: Tensor | None,
+    pair_bias: Tensor | None,
+) -> bool:
+    return _supports_pair_bias_contract(
+        query,
+        key,
+        value,
+        mask,
+        pair_bias,
+    ) and _pair_bias_attention_forward_launchable(query, key, value, mask, pair_bias)
+
+
+def triton_pair_bias_attention(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    mask: Tensor | None = None,
+    pair_bias: Tensor | None = None,
+    *,
+    scale: float | None = None,
+    prepared: PreparedAttention | None = None,
+    validate_only: bool = False,
+) -> Tensor:
+    if validate_only:
+        precision = prepared.precision if prepared is not None else matmul_precision(query.dtype)
+        if is_tracing(query):
+            with torch.no_grad():
+                return _pair_bias_attention_inference(query, key, value, mask, pair_bias, scale, precision, True)
+        return run_attention_forward(
+            _PAIR_BIAS_BACKEND,
+            query,
+            key,
+            value,
+            mask,
+            pair_bias,
+            scale=scale,
+            precision=precision,
+            prepared=prepared,
+            validate_only=True,
+        )[0]
+    operands = tuple(tensor for tensor in (query, key, value, mask, pair_bias) if tensor is not None)
+    if tensors_need_grad(query, key, value, pair_bias) and plain_tensor_call(*operands):
+        if mask is not None:
+            previous_strides = mask.stride()
+            mask = prepare_attention_mask(mask)
+            if prepared is not None and mask.stride() != previous_strides:
+                prepared = replace(
+                    prepared,
+                    problem=_PAIR_BIAS_BACKEND.bind_problem(
+                        query, key, value, mask, pair_bias, bind_launch_strides=True
+                    ),
+                )
+        precision = prepared.precision if prepared is not None else matmul_precision(query.dtype)
+        return _EagerPairBiasAttention.apply(query, key, value, mask, pair_bias, scale, precision, prepared)
+    return dispatch_attention(
+        _PAIR_BIAS_BACKEND,
+        query,
+        key,
+        value,
+        mask,
+        pair_bias,
+        scale,
+        _pair_bias_attention_inference,
+        _pair_bias_attention_forward,
+        prepared=prepared,
+    )
 
 
 def _supports_pair_bias_contract(
@@ -85,36 +153,6 @@ def _supports_pair_bias_contract(
     )
 
 
-def supports_pair_bias_attention(
-    query: Tensor,
-    key: Tensor,
-    value: Tensor,
-    mask: Tensor | None,
-    pair_bias: Tensor | None,
-) -> bool:
-
-    return _supports_pair_bias_contract(
-        query,
-        key,
-        value,
-        mask,
-        pair_bias,
-    ) and _pair_bias_attention_forward_launchable(query, key, value, mask, pair_bias)
-
-
-def prepare_pair_bias_attention(
-    query: Tensor,
-    key: Tensor,
-    value: Tensor,
-    mask: Tensor | None,
-    pair_bias: Tensor | None,
-) -> PreparedAttention | None:
-
-    if is_compiling():
-        raise RuntimeError("pair-bias eager admission must not run while compiling")
-    return _prepare_eager_pair_bias_attention(query, key, value, mask, pair_bias)
-
-
 def _prepare_eager_pair_bias_attention(
     query: Tensor,
     key: Tensor,
@@ -122,20 +160,10 @@ def _prepare_eager_pair_bias_attention(
     mask: Tensor | None,
     pair_bias: Tensor | None,
 ) -> PreparedAttention | None:
-
-    global _PAIR_BIAS_EAGER_ADMISSION
-
-    precision = matmul_precision(query.dtype, _PAIR_BIAS_FLOAT32_DOT)
-    key_metadata = attention_admission_key(
-        (query, key, value, mask, pair_bias),
-        precision=precision,
-    )
-    cached = _PAIR_BIAS_EAGER_ADMISSION
-    if cached is not None and cached[0] == key_metadata:
-        return cached[1]
+    precision = matmul_precision(query.dtype)
+    key_metadata = attention_admission_key((query, key, value, mask, pair_bias), precision=precision)
     prepared = _PAIR_BIAS_EAGER_ADMISSIONS.get(key_metadata)
     if prepared is not None:
-        _PAIR_BIAS_EAGER_ADMISSION = key_metadata, prepared
         return prepared
     if not _supports_pair_bias_contract(query, key, value, mask, pair_bias):
         return None
@@ -148,60 +176,7 @@ def _prepare_eager_pair_bias_attention(
         pair_bias,
         precision=precision,
     )
-    if prepared is not None:
-        if len(_PAIR_BIAS_EAGER_ADMISSIONS) >= 32:
-            _PAIR_BIAS_EAGER_ADMISSIONS.clear()
-        _PAIR_BIAS_EAGER_ADMISSIONS[key_metadata] = prepared
-        _PAIR_BIAS_EAGER_ADMISSION = key_metadata, prepared
-    return prepared
-
-
-def triton_pair_bias_attention(
-    query: Tensor,
-    key: Tensor,
-    value: Tensor,
-    mask: Tensor | None = None,
-    pair_bias: Tensor | None = None,
-    *,
-    scale: float | None = None,
-    prepared: PreparedAttention | None = None,
-) -> Tensor:
-
-    operands = tuple(tensor for tensor in (query, key, value, mask, pair_bias) if tensor is not None)
-    if (
-        not is_compiling()
-        and tensors_need_grad(query, key, value, pair_bias)
-        and all(type(tensor) in (Tensor, torch.nn.Parameter) for tensor in operands)
-        and not is_in_torch_dispatch_mode()
-        and not torch.overrides.has_torch_function(operands)
-        and not functorch_transforms_active()
-    ):
-        if mask is not None:
-            previous_strides = mask.stride()
-            mask = prepare_attention_mask(mask)
-            if prepared is not None and mask.stride() != previous_strides:
-                prepared = replace(
-                    prepared,
-                    problem=_PAIR_BIAS_BACKEND.bind_problem(
-                        query, key, value, mask, pair_bias, bind_launch_strides=True
-                    ),
-                )
-        precision = (
-            prepared.precision if prepared is not None else matmul_precision(query.dtype, _PAIR_BIAS_FLOAT32_DOT)
-        )
-        return _EagerPairBiasAttention.apply(query, key, value, mask, pair_bias, scale, precision, prepared)
-    return dispatch_attention(
-        _PAIR_BIAS_BACKEND,
-        query,
-        key,
-        value,
-        mask,
-        pair_bias,
-        scale,
-        _pair_bias_attention_inference,
-        _pair_bias_attention_forward,
-        prepared=prepared,
-    )
+    return None if prepared is None else _PAIR_BIAS_EAGER_ADMISSIONS.store(key_metadata, prepared)
 
 
 class _EagerPairBiasAttention(torch.autograd.Function):
@@ -328,6 +303,7 @@ def _pair_bias_attention_inference(
     pair_bias: Tensor | None,
     scale: float | None,
     precision: str,
+    validate_only: bool = False,
 ) -> Tensor:
     output, _, _ = run_attention_forward(
         _PAIR_BIAS_BACKEND,
@@ -340,6 +316,7 @@ def _pair_bias_attention_inference(
         precision=precision,
         contiguous_zero_scale=True,
         write_lse=False,
+        validate_only=validate_only,
     )
     return output
 
@@ -417,7 +394,10 @@ def _pair_bias_attention_inference_fake(
     pair_bias: Tensor | None,
     scale: float | None,
     precision: str,
+    validate_only: bool = False,
 ) -> Tensor:
+    if validate_only:
+        return torch.empty((), device="cpu", dtype=torch.bool)
     return attention_score_result(query, contiguous=scale == 0.0)
 
 
@@ -528,6 +508,7 @@ def _segmented_pair_bias_attention_inference(
     bias_heads: int,
     scale: float | None,
     precision: str,
+    validate_only: bool = False,
 ) -> Tensor:
     return _run_segmented_pair_bias_attention_forward(
         query,
@@ -547,6 +528,7 @@ def _segmented_pair_bias_attention_inference(
         precision=precision,
         contiguous_zero_scale=True,
         write_lse=False,
+        validate_only=validate_only,
     )[0]
 
 
@@ -604,6 +586,7 @@ def _segmented_pair_bias_attention_inference_fake(
     bias_heads: int,
     scale: float | None,
     precision: str,
+    validate_only: bool = False,
 ) -> Tensor:
     del (
         key,
@@ -620,6 +603,8 @@ def _segmented_pair_bias_attention_inference_fake(
         bias_heads,
         precision,
     )
+    if validate_only:
+        return torch.empty((), device="cpu", dtype=torch.bool)
     return attention_score_result(query, contiguous=scale == 0.0)
 
 
@@ -890,9 +875,9 @@ def triton_segmented_pair_bias_attention(
     bias_groups: int,
     bias_heads: int,
     scale: float | None,
+    validate_only: bool = False,
 ) -> Tensor:
-
-    precision = matmul_precision(query.dtype, _SEGMENTED_PAIR_BIAS_FLOAT32_DOT)
+    precision = matmul_precision(query.dtype)
     compiling = is_compiling()
     external_fake = False if compiling else is_external_fake(query)
     args = (
@@ -912,8 +897,8 @@ def triton_segmented_pair_bias_attention(
         scale,
         precision,
     )
-    if not tensors_need_grad(query, key, value, pair_bias):
-        if not compiling and not external_fake:
+    if validate_only or not tensors_need_grad(query, key, value, pair_bias):
+        if not validate_only and not compiling and not external_fake:
             return _run_segmented_pair_bias_attention_forward(
                 query,
                 key,
@@ -932,6 +917,9 @@ def triton_segmented_pair_bias_attention(
                 precision=precision,
                 write_lse=False,
             )[0]
+        if validate_only:
+            with torch.no_grad():
+                return _segmented_pair_bias_attention_inference(*args, validate_only=True)
         return _segmented_pair_bias_attention_inference(*args)
     output, _, _ = _segmented_pair_bias_attention_forward(*args, compiling or external_fake)
     return output

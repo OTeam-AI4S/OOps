@@ -26,12 +26,10 @@ from dataclasses import replace
 import torch
 
 from oops.core import LaunchProfileDelta, TargetProfile, TargetSelector
-from oops.runtime import HALF_DTYPES
 
 from ..schedule import (
-    GateMultiplyConfig,
-    GateMultiplyProblem,
-    GateMultiplyRule,
+    GateLinearProblem,
+    GateLinearRule,
     GateProjectionConfig,
     GateProjectionProblem,
     GateProjectionRule,
@@ -54,11 +52,17 @@ PROJECTION_TARGETS = (
         ),
     ),
 )
-MULTIPLY_TARGETS = (
+LINEAR_TARGETS = (
     TargetProfile(
         _SM80,
-        LaunchProfileDelta[GateMultiplyProblem, GateMultiplyConfig](
-            rules=(GateMultiplyRule(replace(generic.MULTIPLY_FALLBACK.default, block_rows=16), HALF_DTYPES),)
+        LaunchProfileDelta[GateLinearProblem, GateProjectionConfig](
+            rules=(
+                GateLinearRule(
+                    replace(generic.LINEAR_FORWARD_FALLBACK.default, block_gate=128, block_reduction=32),
+                    (torch.float32,),
+                    min_values=1 << 21,
+                ),
+            )
         ),
     ),
 )

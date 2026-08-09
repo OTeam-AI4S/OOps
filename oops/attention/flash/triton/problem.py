@@ -58,9 +58,19 @@ def resolve_scale(head_size: int, scale: float | None) -> float:
     return float(head_size**-0.5 if scale is None else scale)
 
 
-def empty_attention_gradient(operand: Tensor, block_channel: int) -> Tensor:
+def empty_attention_gradient(
+    operand: Tensor,
+    block_channel: int,
+    *,
+    out: Tensor | None = None,
+    memory_format: torch.memory_format = torch.preserve_format,
+) -> Tensor:
     dtype = torch.float32 if operand.shape[-1] > block_channel else operand.dtype
-    return torch.empty_like(operand, dtype=dtype)
+    return (
+        out
+        if out is not None and out.dtype == dtype
+        else torch.empty_like(operand, dtype=dtype, memory_format=memory_format)
+    )
 
 
 def zero_attention_gradient(operand: Tensor) -> Tensor:
@@ -92,17 +102,14 @@ class AttentionLaunchContext:
 
     @property
     def score_elements(self) -> int:
-
         return self.query_length * self.key_length
 
     @property
     def block_channel(self) -> int:
-
         return block_channel_size(self.head_size)
 
     @property
     def has_mask(self) -> bool:
-
         return self.mask_kind != 0
 
 
@@ -117,7 +124,6 @@ class AttentionTensorLayout(Enum):
 
 def attention_tensor_strides(layout: AttentionTensorLayout, tensor: Tensor) -> Strides5:
     r"""Logical stride order: ``(batch, group, token, head, channel)``."""
-
     del layout
     batch, group, head, token, channel = degenerate_strides(tensor, 5)
     return batch, group, token, head, channel
@@ -125,7 +131,6 @@ def attention_tensor_strides(layout: AttentionTensorLayout, tensor: Tensor) -> S
 
 def attention_lse_strides(tensor: Tensor | None) -> Strides4:
     r"""Logical stride order: ``(batch, group, head, token)``."""
-
     if tensor is None:
         return 0, 0, 0, 0
     batch, group, head, token = degenerate_strides(tensor, 4)
@@ -134,7 +139,6 @@ def attention_lse_strides(tensor: Tensor | None) -> Strides4:
 
 def attention_bias_strides(tensor: Tensor | None) -> Strides5:
     r"""Logical stride order: ``(batch, group, head, query, key)``."""
-
     if tensor is None:
         return 0, 0, 0, 0, 0
     batch, group, head, query, key = degenerate_strides(tensor, 5)
@@ -150,7 +154,6 @@ def attention_bias_strides(tensor: Tensor | None) -> Strides5:
 
 
 def attention_shared_bias_strides(tensor: Tensor) -> Strides4:
-
     batch, _group, head, query, key = attention_bias_strides(tensor)
     return batch, head, query, key
 
@@ -203,13 +206,12 @@ class AttentionProblem:
 
 
 def supports_head_major_qkv(query: Tensor, key: Tensor, value: Tensor) -> bool:
-
     if not (
         query.is_cuda
         and key.is_cuda
         and value.is_cuda
         and tensors_share_device(query, key, value)
-        and query.dim() in (4, 5)
+        and query.dim() in (3, 4, 5)
         and key.dim() == query.dim()
         and value.dim() == query.dim()
         and query.dtype in SUPPORTED_DTYPES
@@ -234,7 +236,6 @@ def supports_head_major_qkv(query: Tensor, key: Tensor, value: Tensor) -> bool:
 
 
 def supports_pair_mask(query: Tensor, key: Tensor, mask: Tensor | None) -> bool:
-
     if mask is None:
         return True
     kind = pair_mask_kind(query, mask)
@@ -268,7 +269,6 @@ def pair_mask_batch_layout(mask: Tensor | None) -> tuple[tuple[int, int], ...]:
 
 
 def pair_mask_strides(query: Tensor, mask_kind: int, mask: Tensor | None) -> Strides5:
-
     if mask_kind == MASK_NONE or mask is None:
         return (0, 0, 0, 0, 0)
     head_stride = 0
@@ -306,7 +306,6 @@ def supports_attention_bias_dtype(query: Tensor, bias: Tensor) -> bool:
 
 
 def supports_pair_bias(query: Tensor, key: Tensor, pair_bias: Tensor | None) -> bool:
-
     if pair_bias is None:
         return True
     if pair_bias.dim() != query.dim():

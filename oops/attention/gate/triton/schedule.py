@@ -42,24 +42,20 @@ _ConfigT = TypeVar("_ConfigT")
 
 
 @dataclass(frozen=True, slots=True)
-class GateMultiplyProblem:
-
+class GateLinearProblem:
     rows: int
-    heads: int
-    head_size: int
+    out_channels: int
+    in_channels: int
     dtype: torch.dtype
-
-    def __post_init__(self) -> None:
-        validate_positive_parameters(heads=self.heads, head_size=self.head_size)
+    input_precision: str
 
     @property
-    def gate_channels(self) -> int:
-        return self.heads * self.head_size
+    def output_elements(self) -> int:
+        return self.rows * self.out_channels
 
 
 @dataclass(frozen=True, slots=True)
 class GateProjectionProblem:
-
     rows: int
     single_channels: int
     heads: int
@@ -73,30 +69,7 @@ class GateProjectionProblem:
 
 
 @dataclass(frozen=True, slots=True)
-class GateMultiplyConfig:
-
-    block_rows: int
-    block_columns: int
-    num_warps: int
-    prefer_flat_grid: bool = False
-
-    def __post_init__(self) -> None:
-        validate_positive_parameters(num_warps=self.num_warps)
-        _require_power_of_two("gate block_rows", self.block_rows)
-        _require_power_of_two("gate block_columns", self.block_columns)
-
-    def blocks(self, gate_channels: int) -> tuple[int, int]:
-        columns = min(self.block_columns, _next_power_of_two(max(gate_channels, 1)))
-        return self.block_rows * (self.block_columns // columns), columns
-
-    def grid(self, rows: int, gate_channels: int) -> tuple[int, int]:
-        block_rows, block_columns = self.blocks(gate_channels)
-        return _ceil_div(rows, block_rows), _ceil_div(gate_channels, block_columns)
-
-
-@dataclass(frozen=True, slots=True)
 class GateProjectionConfig:
-
     block_rows: int = 64
     block_gate: int = 32
     block_reduction: int = 64
@@ -117,24 +90,25 @@ class GateProjectionConfig:
             self.block_rows, self.block_reduction, self.block_gate, element_size, 1, buffers=self.num_stages
         )
 
-    def grid(self, rows: int, gate_channels: int) -> tuple[int, int]:
-        return _ceil_div(rows, self.block_rows), _ceil_div(gate_channels, self.block_gate)
+    def grid(self, rows: int, columns: int) -> tuple[int, int]:
+        return _ceil_div(rows, self.block_rows), _ceil_div(columns, self.block_gate)
 
-    def fit(self, problem: GateProjectionProblem, shared_memory_bytes: int) -> GateProjectionConfig | None:
+    def fit_dimensions(
+        self, rows: int, columns: int, reduction: int, element_size: int, shared_memory_bytes: int
+    ) -> GateProjectionConfig | None:
         config = replace(
             self,
-            block_rows=min(self.block_rows, max(16, _next_power_of_two(problem.rows))),
-            block_gate=min(self.block_gate, max(16, _next_power_of_two(problem.gate_channels))),
-            block_reduction=min(self.block_reduction, max(16, _next_power_of_two(max(1, problem.single_channels)))),
+            block_rows=min(self.block_rows, max(16, _next_power_of_two(max(1, rows)))),
+            block_gate=min(self.block_gate, max(16, _next_power_of_two(max(1, columns)))),
+            block_reduction=min(self.block_reduction, max(16, _next_power_of_two(max(1, reduction)))),
         )
-        element_size = problem.dtype.itemsize
         if config.staged_bytes(element_size) <= shared_memory_bytes:
             return config
         tile = narrowed_dot_tile(
             (
-                (rows, columns)
-                for rows in halved_dot_blocks(config.block_rows)
-                for columns in halved_dot_blocks(config.block_gate)
+                (r_block, c_block)
+                for r_block in halved_dot_blocks(config.block_rows)
+                for c_block in halved_dot_blocks(config.block_gate)
             ),
             config.block_reduction,
             element_size,
@@ -144,6 +118,24 @@ class GateProjectionConfig:
         if tile is None:
             return None
         return replace(config, block_rows=tile[0], block_gate=tile[1], num_stages=1)
+
+    def fit(self, problem: GateProjectionProblem, shared_memory_bytes: int) -> GateProjectionConfig | None:
+        return self.fit_dimensions(
+            problem.rows,
+            problem.gate_channels,
+            problem.single_channels,
+            problem.dtype.itemsize,
+            shared_memory_bytes,
+        )
+
+    def fit_linear(self, problem: GateLinearProblem, shared_memory_bytes: int) -> GateProjectionConfig | None:
+        return self.fit_dimensions(
+            problem.rows,
+            problem.out_channels,
+            problem.in_channels,
+            problem.dtype.itemsize,
+            shared_memory_bytes,
+        )
 
 
 def _gate_launch_grid(grid: tuple[int, int], prefer_flat: bool) -> tuple[tuple[int, ...], bool]:
@@ -156,7 +148,6 @@ def _gate_launch_grid(grid: tuple[int, int], prefer_flat: bool) -> tuple[tuple[i
 
 @dataclass(frozen=True, slots=True)
 class GateProjectionRule:
-
     config: GateProjectionConfig
     dtypes: tuple[torch.dtype, ...] | None = None
     min_values: int = 0
@@ -169,17 +160,21 @@ class GateProjectionRule:
 
 
 @dataclass(frozen=True, slots=True)
-class GateMultiplyRule:
-
-    config: GateMultiplyConfig
+class GateLinearRule:
+    config: GateProjectionConfig
     dtypes: tuple[torch.dtype, ...] | None = None
     min_values: int = 0
+    min_reduction: int = 0
 
-    def can_implement(self, problem: GateMultiplyProblem) -> bool:
+    def can_implement(self, problem: GateLinearProblem) -> bool:
         return self.dtypes is None or problem.dtype in self.dtypes
 
-    def is_preferred(self, problem: GateMultiplyProblem) -> bool:
-        return self.can_implement(problem) and problem.rows * problem.gate_channels >= self.min_values
+    def is_preferred(self, problem: GateLinearProblem) -> bool:
+        return (
+            self.can_implement(problem)
+            and problem.output_elements >= self.min_values
+            and problem.in_channels >= self.min_reduction
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,5 +189,5 @@ class GatePhaseProfile(Generic[_ProblemT, _ConfigT]):
 @dataclass(frozen=True, slots=True)
 class GateAttentionOutputScheduleCatalog:
     projection: GatePhaseProfile[GateProjectionProblem, GateProjectionConfig]
-    multiply_forward: GatePhaseProfile[GateMultiplyProblem, GateMultiplyConfig]
-    multiply_backward: GatePhaseProfile[GateMultiplyProblem, GateMultiplyConfig]
+    linear_forward: GatePhaseProfile[GateLinearProblem, GateProjectionConfig]
+    backward_activation: GatePhaseProfile[GateLinearProblem, GateProjectionConfig]

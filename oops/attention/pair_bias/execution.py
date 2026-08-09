@@ -33,7 +33,15 @@ from .nested import (
 
 
 def _execute_pair_bias_attention(
-    query, key, value, mask, pair_bias, scale, *, validate_primals: _PrimalValidator | None = None
+    query,
+    key,
+    value,
+    mask,
+    pair_bias,
+    scale,
+    *,
+    validate_primals: _PrimalValidator | None = None,
+    skip_values: bool = False,
 ):
     if isinstance(query, NestedTensor):
         if not isinstance(key, NestedTensor) or not isinstance(value, NestedTensor):
@@ -51,17 +59,19 @@ def _execute_pair_bias_attention(
         )
         if rectangular:
             return _pair_bias_attention_rectangular(
-                query, key, value, mask, pair_bias, scale, validate_primals=validate_primals
+                query, key, value, mask, pair_bias, scale, validate_primals=validate_primals, skip_values=skip_values
             )
         if query.ndim > 5:
             return _pair_bias_attention_nested_prefix(
-                query, key, value, mask, pair_bias, scale, validate_primals=validate_primals
+                query, key, value, mask, pair_bias, scale, validate_primals=validate_primals, skip_values=skip_values
             )
-        return _pair_bias_attention_nested(query, key, value, mask, pair_bias, scale, validate_primals=validate_primals)
+        return _pair_bias_attention_nested(
+            query, key, value, mask, pair_bias, scale, validate_primals=validate_primals, skip_values=skip_values
+        )
     if isinstance(key, NestedTensor) or isinstance(value, NestedTensor):
         raise ValueError("pair_bias_attention query, key, and value must all use NestedTensor")
     if isinstance(mask, NestedTensor) or isinstance(pair_bias, NestedTensor):
         raise ValueError("pair_bias_attention dense query/key/value cannot use NestedTensor mask or pair_bias")
     if validate_primals is not None:
         validate_primals(query, key, value, pair_bias)
-    return _pair_bias_attention_dense(query, key, value, mask, pair_bias, scale)
+    return _pair_bias_attention_dense(query, key, value, mask, pair_bias, scale, skip_values=skip_values)

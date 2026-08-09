@@ -34,13 +34,14 @@ from oops.runtime.nested import rectangular_packed_values, rectangular_values
 
 from . import triton as _triton
 from .bias_layout import _canonical_nested_pair_bias
-from .dense import _pair_bias_attention_dense
+from .dense import _pair_bias_attention_dense, _zero_attention_values
 from .mask_layout import _resolve_packed_mask_layout
 from .packed import (
     _grouped_attention_metadata,
     _nested_attention_metadata,
     _pair_bias_attention_sample_tables,
     _rectangular_attention_values,
+    _shape_only_attention_view,
     _wrap_rectangular_attention_values,
 )
 from .prefix_layout import (
@@ -63,6 +64,7 @@ def _pair_bias_attention_rectangular(
     scale: float | None,
     *,
     validate_primals: _PrimalValidator | None,
+    skip_values: bool,
 ) -> NestedTensor:
     q = rectangular_values(query)
     k = q if key is query else rectangular_values(key)
@@ -87,7 +89,7 @@ def _pair_bias_attention_rectangular(
         keep = keep.unsqueeze(-2)
     if validate_primals is not None:
         validate_primals(q, k, v, bias)
-    output = _pair_bias_attention_dense(q, k, v, keep, bias, scale)
+    output = _pair_bias_attention_dense(q, k, v, keep, bias, scale, skip_values=skip_values)
     return query.packed_like(rectangular_packed_values(query, output))
 
 
@@ -100,6 +102,7 @@ def _pair_bias_attention_nested_prefix(
     scale: float | None,
     *,
     validate_primals: _PrimalValidator | None,
+    skip_values: bool,
 ) -> NestedTensor:
     if key.ndim != query.ndim or value.ndim != query.ndim:
         raise ValueError("pair_bias_attention query, key and value must share their group prefix")
@@ -108,7 +111,10 @@ def _pair_bias_attention_nested_prefix(
     ragged_groups = any(axis == group_axis for axis in query.ragged_dims)
     prefix_rank = group_axis if ragged_groups else group_rank
     group_order = tuple(axis for axis in query.packed_dim_order if axis < prefix_rank)
-    q, k, v = (_flatten_attention_groups(operand, group_order, ragged_groups) for operand in (query, key, value))
+    q, k, v = (
+        _flatten_attention_groups(operand, group_order, ragged_groups, prepare_values=not skip_values)
+        for operand in (query, key, value)
+    )
     groups = q.packed_shape[1 : prefix_rank + 1]
     require_shape_match(
         k.packed_shape[1 : prefix_rank + 1], groups, "pair_bias_attention query and key prefixes must match"
@@ -128,8 +134,11 @@ def _pair_bias_attention_nested_prefix(
         validate_primals=validate_primals,
         prefixed=(q, k, v),
         prefixed_ragged_groups=ragged_groups,
+        skip_values=skip_values,
         indexed_mask=_prefixed_mask_layout(query, key, mask, group_order, q.values.shape[1], ragged_groups),
-        indexed_bias=_prefixed_bias_layout(query, key, pair_bias, group_order, q.values.shape[1], ragged_groups),
+        indexed_bias=_prefixed_bias_layout(
+            query, key, pair_bias, group_order, q.values.shape[1], ragged_groups, prepare_values=not skip_values
+        ),
     )
 
 
@@ -146,16 +155,17 @@ def _pair_bias_attention_nested(
     indexed_bias: tuple[Tensor, Tensor] | None = None,
     prefixed: tuple[PrefixedAttentionOperand, PrefixedAttentionOperand, PrefixedAttentionOperand] | None = None,
     prefixed_ragged_groups: bool = False,
+    skip_values: bool = False,
 ) -> NestedTensor:
     if prefixed is None:
         query_values, query_offsets, implicit_group, packed_groups, packed_layout = _canonical_nested_qkv(
-            "query", query
+            "query", query, prepare_values=not skip_values
         )
         key_values, key_offsets, key_implicit_group, key_packed_groups, key_packed_layout = _canonical_nested_qkv(
-            "key", key
+            "key", key, prepare_values=not skip_values
         )
         value_values, value_offsets, value_implicit_group, value_packed_groups, value_packed_layout = (
-            _canonical_nested_qkv("value", value)
+            _canonical_nested_qkv("value", value, prepare_values=not skip_values)
         )
         if (key_implicit_group, key_packed_groups) != (implicit_group, packed_groups) or (
             value_implicit_group,
@@ -205,7 +215,7 @@ def _pair_bias_attention_nested(
             mask_kind,
             mask_groups,
             derived_mask_offsets,
-        ) = _canonical_nested_mask(mask, implicit_group)
+        ) = _canonical_nested_mask(mask, implicit_group, prepare_values=not skip_values)
         mask_total_cells = mask_values.shape[0] * mask_values.shape[1]
         require_shape(
             (mask_values.shape[2] == 1) | (mask_values.shape[2] == query_values.shape[2]),
@@ -219,7 +229,7 @@ def _pair_bias_attention_nested(
     elif pair_bias is None:
         bias_values = bias_table = None
     else:
-        bias_values, bias_table = _canonical_nested_pair_bias(query, key, pair_bias)
+        bias_values, bias_table = _canonical_nested_pair_bias(query, key, pair_bias, prepare_values=not skip_values)
     bias_groups, bias_heads = (0, 0) if bias_values is None else bias_values.shape[1:]
 
     if packed_layout == 2:
@@ -274,35 +284,43 @@ def _pair_bias_attention_nested(
         query_table = query_offsets
     query_reference = None if packed_groups or query.ragged_dims == () else query
     key_reference = None if prefixed_ragged_groups or key_packed_layout == 2 or key.ragged_dims == () else key
-    mask_offsets = None
+    mask_offsets: tuple[Tensor, NestedTensor | None] | None = None
     if mask_table is not None:
         mask_offsets = mask_table, None
     elif mask is not None and mask_packed is not None:
         mask_offsets = mask_packed, None if derived_mask_offsets else mask
-    bias_offsets = None
+    bias_offsets: tuple[Tensor, NestedTensor | None] | None = None
     if bias_table is not None:
         bias_offsets = bias_table, None
     elif pair_bias is not None:
         bias_offsets = pair_bias.packed_offsets(dtype=torch.int64), pair_bias
-    device_query_offsets, device_key_offsets, mask_device, bias_device = _pair_bias_attention_sample_tables(
-        (query_table, query_reference), (key_offsets, key_reference), mask_offsets, bias_offsets, device
+    query_sample_offsets, key_sample_offsets, mask_sample_offsets, bias_sample_offsets = (
+        _pair_bias_attention_sample_tables(
+            (query_table, query_reference),
+            (key_offsets, key_reference),
+            mask_offsets,
+            bias_offsets,
+            device,
+            prepare_values=not skip_values,
+        )
     )
-    unused_offsets = device_key_offsets if packed_groups else device_query_offsets
-    device_mask_offsets = unused_offsets if mask_device is None else mask_device
-    device_bias_offsets = unused_offsets if bias_device is None else bias_device
+    unused_offsets = key_sample_offsets if packed_groups else query_sample_offsets
+    mask_sample_offsets = unused_offsets if mask_sample_offsets is None else mask_sample_offsets
+    bias_sample_offsets = unused_offsets if bias_sample_offsets is None else bias_sample_offsets
     if not _triton.supports_segmented_pair_bias_attention(
         query_values,
         key_values,
         value_values,
         mask_values,
         bias_values,
-        device_query_offsets,
-        device_key_offsets,
-        device_mask_offsets,
-        device_bias_offsets,
+        query_sample_offsets,
+        key_sample_offsets,
+        mask_sample_offsets,
+        bias_sample_offsets,
         mask_groups=mask_groups,
         bias_groups=bias_groups,
         bias_heads=bias_heads,
+        validate_only=skip_values,
     ):
         raise unsupported(
             "pair_bias_attention",
@@ -321,16 +339,27 @@ def _pair_bias_attention_nested(
         value_values,
         mask_values,
         bias_values,
-        device_query_offsets,
-        device_key_offsets,
-        device_mask_offsets,
-        device_bias_offsets,
+        query_sample_offsets,
+        key_sample_offsets,
+        mask_sample_offsets,
+        bias_sample_offsets,
         mask_kind=mask_kind,
         mask_groups=mask_groups,
         bias_groups=bias_groups,
         bias_heads=bias_heads,
         scale=scale,
+        validate_only=skip_values,
     )
+    if skip_values:
+        if compiling:
+            torch._assert_async(output_values, "pair_bias_attention packed validation failed")
+        output_values = _zero_attention_values(
+            query_values,
+            query.values(),
+            key.values(),
+            value.values(),
+            None if pair_bias is None else pair_bias.values(),
+        )
     if prefixed is not None:
         return _restore_attention_groups(query, output_values, prefixed[0])
     if query.ragged_dims == ():
@@ -343,10 +372,12 @@ def _pair_bias_attention_nested(
     return query.packed_like(output_values)
 
 
-def _canonical_nested_qkv(operand: str, nested: NestedTensor) -> tuple[Tensor, Tensor, bool, bool, int]:
+def _canonical_nested_qkv(
+    operand: str, nested: NestedTensor, *, prepare_values: bool
+) -> tuple[Tensor, Tensor, bool, bool, int]:
     rank, ragged, order = nested.ndim, nested.ragged_dims, nested.packed_dim_order
     if (rank == 4 or rank == 5) and ragged == ():
-        values, implicit_group, offsets = _rectangular_attention_values(nested)
+        values, implicit_group, offsets = _rectangular_attention_values(nested, prepare_values=prepare_values)
         return values, offsets, implicit_group, False, 0
     if rank == 4 and ragged == (1,) and order == (1, 0, 2):
         implicit_group, packed_groups, packed_layout = True, False, 0
@@ -382,10 +413,14 @@ def _canonical_nested_qkv(operand: str, nested: NestedTensor) -> tuple[Tensor, T
 def _canonical_nested_mask(
     mask: NestedTensor,
     implicit_query_group: bool,
+    *,
+    prepare_values: bool,
 ) -> tuple[Tensor, Tensor, Tensor | None, Tensor, int, int, bool]:
     rank, ragged, order = mask.ndim, mask.ragged_dims, mask.packed_dim_order
     if not ragged and (rank == 2 or (not implicit_query_group and rank == 3)):
         values = rectangular_values(mask)
+        if not prepare_values:
+            values = _shape_only_attention_view(values)
         if rank == 2:
             values = values.unsqueeze(1)
         rows = mask.packed_offsets(dtype=torch.int64) * values.shape[-1]

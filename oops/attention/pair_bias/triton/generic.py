@@ -28,12 +28,10 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from oops.core import TargetDescriptor
 from oops.runtime import (
-    FLOAT32_DOT_TF32X3,
     STANDARD_FLOAT_DTYPES,
     cuda_device_caps,
     cuda_device_context,
-    is_compiling,
-    is_external_fake,
+    is_tracing,
     require_shape,
     require_triton_dot_precision,
     tensor_or_placeholder,
@@ -60,7 +58,6 @@ from ...flash.triton import (
 )
 from ...flash.triton.problem import (
     attention_score_result,
-    cast_attention_gradient,
     empty_attention_gradient,
     pair_mask_batch_layout,
     resolve_attention_operand,
@@ -70,10 +67,78 @@ from ...flash.triton.problem import (
 )
 from ...flash.triton.schedule import SegmentedAttentionPlan, SegmentedAttentionProblem
 from . import kernel
-from .bias_backward import _pair_bias_backward
 from .profiles import SCHEDULES, SEGMENTED_SCHEDULES
 
-_PAIR_BIAS_FLOAT32_DOT = FLOAT32_DOT_TF32X3
+
+def supports_segmented_pair_bias_attention(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    mask: Tensor | None,
+    pair_bias: Tensor | None,
+    query_sample_offsets: Tensor,
+    key_sample_offsets: Tensor,
+    mask_sample_offsets: Tensor,
+    bias_sample_offsets: Tensor,
+    *,
+    mask_groups: int,
+    bias_groups: int,
+    bias_heads: int,
+    validate_only: bool = False,
+) -> bool:
+    offsets = (query_sample_offsets, key_sample_offsets, mask_sample_offsets, bias_sample_offsets)
+    packed_groups = query_sample_offsets.dim() == 2
+    indexed_mask = mask is not None and mask_sample_offsets.ndim == 2
+    operands: tuple[Tensor | None, ...] = (query, key, value, mask, pair_bias)
+    if validate_only:
+        offsets_supported = all(offset.dtype is torch.int64 and offset.layout is torch.strided for offset in offsets)
+    else:
+        operands = (*operands, *offsets)
+        offsets_supported = all(
+            offset.is_cuda and offset.dtype is torch.int64 and offset.is_contiguous() for offset in offsets
+        )
+    supported = (
+        query.is_cuda
+        and key.is_cuda
+        and value.is_cuda
+        and tensors_share_device(*(t for t in operands if t is not None))
+        and query.dim() == key.dim() == value.dim() == 4
+        and query.dtype in STANDARD_FLOAT_DTYPES
+        and key.dtype == query.dtype
+        and value.dtype == query.dtype
+        and offsets_supported
+        and query_sample_offsets.dim() in (1, 2)
+        and (not packed_groups or query_sample_offsets.shape[1] in (3, 4))
+        and key_sample_offsets.ndim == 1
+        and (mask_sample_offsets.ndim == 1 or (indexed_mask and mask_sample_offsets.shape[1] >= 5))
+        and (mask is None or (mask.dtype is torch.bool and (indexed_mask or mask.ndim == 3)))
+        and (
+            pair_bias is None
+            or (
+                pair_bias.dim() == 3
+                and (
+                    bias_sample_offsets.dim() == 1
+                    or (bias_sample_offsets.dim() == 2 and bias_sample_offsets.shape[1] >= 9)
+                )
+                and supports_attention_bias_dtype(query, pair_bias)
+            )
+        )
+    )
+    if not supported:
+        return False
+    count = query_sample_offsets.shape[0]
+    relations = [count >= 1, mask_groups >= 0, *(offset.shape[0] == count for offset in offsets[1:])]
+    if mask is not None and not indexed_mask:
+        relations.append(mask.shape[1] == mask_groups)
+    if pair_bias is not None:
+        relations.extend((pair_bias.shape[1] == bias_groups, pair_bias.shape[2] == bias_heads))
+    if is_tracing(query):
+        for relation in relations:
+            if relation is False:
+                return False
+            require_shape(relation, "pair_bias_attention packed batch, mask, and bias extents must match")
+        return True
+    return all(relations)
 
 
 def _pair_bias_attention_forward_launchable(
@@ -139,15 +204,10 @@ def _bind_pair_bias_problem(
 
 _PAIR_BIAS_BACKEND = FlashAttentionBackend(
     operator="pair_bias_attention",
-    float32_dot=_PAIR_BIAS_FLOAT32_DOT,
     bind_problem=_bind_pair_bias_problem,
     schedules=SCHEDULES,
     contiguous_fake_bias_gradient=True,
-    bias_backward=_pair_bias_backward,
 )
-
-
-_SEGMENTED_PAIR_BIAS_FLOAT32_DOT = FLOAT32_DOT_TF32X3
 
 
 def _segmented_problem(
@@ -166,69 +226,6 @@ def _segmented_problem(
         mask_kind=mask_kind,
         input_precision=precision,
     )
-
-
-def supports_segmented_pair_bias_attention(
-    query: Tensor,
-    key: Tensor,
-    value: Tensor,
-    mask: Tensor | None,
-    pair_bias: Tensor | None,
-    query_sample_offsets: Tensor,
-    key_sample_offsets: Tensor,
-    mask_sample_offsets: Tensor,
-    bias_sample_offsets: Tensor,
-    *,
-    mask_groups: int,
-    bias_groups: int,
-    bias_heads: int,
-) -> bool:
-
-    offsets = (query_sample_offsets, key_sample_offsets, mask_sample_offsets, bias_sample_offsets)
-    packed_groups = query_sample_offsets.dim() == 2
-    indexed_mask = mask is not None and mask_sample_offsets.ndim == 2
-    supported = (
-        query.is_cuda
-        and key.is_cuda
-        and value.is_cuda
-        and tensors_share_device(query, key, value, mask, pair_bias, *offsets)
-        and query.dim() == key.dim() == value.dim() == 4
-        and query.dtype in STANDARD_FLOAT_DTYPES
-        and key.dtype == query.dtype
-        and value.dtype == query.dtype
-        and all(offset.is_cuda and offset.dtype is torch.int64 and offset.is_contiguous() for offset in offsets)
-        and query_sample_offsets.dim() in (1, 2)
-        and (not packed_groups or query_sample_offsets.shape[1] in (3, 4))
-        and key_sample_offsets.ndim == 1
-        and (mask_sample_offsets.ndim == 1 or (indexed_mask and mask_sample_offsets.shape[1] >= 5))
-        and (mask is None or (mask.dtype is torch.bool and (indexed_mask or mask.ndim == 3)))
-        and (
-            pair_bias is None
-            or (
-                pair_bias.dim() == 3
-                and (
-                    bias_sample_offsets.dim() == 1
-                    or (bias_sample_offsets.dim() == 2 and bias_sample_offsets.shape[1] >= 9)
-                )
-                and supports_attention_bias_dtype(query, pair_bias)
-            )
-        )
-    )
-    if not supported:
-        return False
-    count = query_sample_offsets.shape[0]
-    relations = [count >= 1, mask_groups >= 0, *(offset.shape[0] == count for offset in offsets[1:])]
-    if mask is not None and not indexed_mask:
-        relations.append(mask.shape[1] == mask_groups)
-    if pair_bias is not None:
-        relations.extend((pair_bias.shape[1] == bias_groups, pair_bias.shape[2] == bias_heads))
-    if is_compiling() or is_external_fake(query):
-        for relation in relations:
-            if relation is False:
-                return False
-            require_shape(relation, "pair_bias_attention packed batch, mask, and bias extents must match")
-        return True
-    return all(relations)
 
 
 def _resolve_segmented_plan(
@@ -271,6 +268,14 @@ def _launch_segmented(
         entry[plan.grid](*operands, **options)
 
 
+def _segmented_forward_plan(
+    query: Tensor, mask_kind: int, query_sample_offsets: Tensor, precision: str
+) -> tuple[SegmentedAttentionProblem, SegmentedAttentionPlan]:
+    require_triton_dot_precision("pair_bias_attention", query.dtype, None, precision)
+    problem = _segmented_problem(query, mask_kind, query_sample_offsets, precision)
+    return problem, _resolve_segmented_plan(problem, AttentionPhase.FORWARD, cuda_device_caps(query.device))
+
+
 def _run_segmented_pair_bias_attention_forward(
     query: Tensor,
     key: Tensor,
@@ -290,16 +295,22 @@ def _run_segmented_pair_bias_attention_forward(
     precision: str,
     write_lse: bool = True,
     contiguous_zero_scale: bool = False,
+    validate_only: bool = False,
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
     contiguous = contiguous_zero_scale and scale == 0.0
     with cuda_device_context(query.device):
+        if validate_only:
+            if query.numel() and key.numel():
+                _segmented_forward_plan(query, mask_kind, query_sample_offsets, precision)
+                resolve_scale(query.shape[-1], scale)
+            return torch.ones((), device="cpu", dtype=torch.bool), None, None
         if query.numel() == 0 or key.numel() == 0:
             output = attention_score_result(
                 query, contiguous=contiguous, zero=True, dtype=torch.float32 if write_lse else query.dtype
             )
             lse = torch.empty(query.shape[:-1], device=query.device, dtype=torch.int64) if write_lse else None
             if write_lse and output.dtype != query.dtype:
-                return output.to(query.dtype), lse, output
+                return torch.zeros_like(output, dtype=query.dtype), lse, output
             return output, lse, None
         query, key, value = resolve_attention_qkv(query, key, value, scale)
         mask = None if mask is None else resolve_attention_operand(mask)
@@ -308,30 +319,19 @@ def _run_segmented_pair_bias_attention_forward(
         key_sample_offsets = resolve_attention_operand(key_sample_offsets).contiguous()
         mask_sample_offsets = _segmented_mask_layout(mask, mask_sample_offsets, query_sample_offsets)
         bias_sample_offsets = resolve_attention_operand(bias_sample_offsets).contiguous()
-        require_triton_dot_precision(
-            "pair_bias_attention",
-            query.dtype,
-            _SEGMENTED_PAIR_BIAS_FLOAT32_DOT,
-            precision,
-        )
-        problem = _segmented_problem(query, mask_kind, query_sample_offsets, precision)
+        problem, plan = _segmented_forward_plan(query, mask_kind, query_sample_offsets, precision)
         packed_groups = query_sample_offsets.shape[1] if query_sample_offsets.ndim == 2 else 0
         indexed_mask = mask is not None and mask_sample_offsets.ndim == 2
         mask_layout_width = mask_sample_offsets.shape[1] if indexed_mask else 0
         bias_layout_width = bias_sample_offsets.shape[1] if bias_sample_offsets.ndim == 2 else 0
-        # Unit token axes share the flattened group storage's addressing.
         separate_group_axes = sum(
             int(packed_groups and tensor.shape[1] != 1) << axis for axis, tensor in enumerate((query, key, value))
         )
-        plan = _resolve_segmented_plan(problem, AttentionPhase.FORWARD, cuda_device_caps(query.device))
         tile = plan.tile
         block_key = tile.block_key
         assert block_key is not None
         # Backward centering reads the normalized output before storage-dtype rounding.
-        staged_head = problem.head_size > tile.block_channel
-        output = attention_score_result(
-            query, contiguous=contiguous, dtype=torch.float32 if write_lse or staged_head else query.dtype
-        )
+        output = attention_score_result(query, contiguous=contiguous, dtype=torch.float32 if write_lse else query.dtype)
         public_output = (
             torch.empty_like(output, dtype=query.dtype) if write_lse and output.dtype != query.dtype else None
         )
@@ -390,11 +390,11 @@ def _run_segmented_pair_bias_attention_forward(
         )
         if public_output is not None:
             return public_output, lse, output
-        return (output if write_lse else output.to(query.dtype)), lse, None
+        return output, lse, None
 
 
 def _run_segmented_pair_bias_attention_backward(
-    grad_output: Tensor,
+    upstream: Tensor,
     query: Tensor,
     key: Tensor,
     value: Tensor,
@@ -447,7 +447,7 @@ def _run_segmented_pair_bias_attention_backward(
         mask = None if mask is None else resolve_attention_operand(mask)
         pair_bias = None if pair_bias is None else resolve_attention_operand(pair_bias)
         lse = resolve_attention_operand(lse)
-        grad_output = resolve_attention_operand(grad_output.to(query.dtype))
+        upstream = resolve_attention_operand(upstream if upstream.dtype == query.dtype else upstream.to(query.dtype))
         query_sample_offsets = resolve_attention_operand(query_sample_offsets).contiguous()
         key_sample_offsets = resolve_attention_operand(key_sample_offsets).contiguous()
         mask_sample_offsets = _segmented_mask_layout(mask, mask_sample_offsets, query_sample_offsets)
@@ -464,56 +464,47 @@ def _run_segmented_pair_bias_attention_backward(
         effective_scale = resolve_scale(problem.head_size, scale)
         keep_mask = tensor_or_placeholder(mask, query)
         kernel_bias = tensor_or_placeholder(pair_bias, query)
+
+        # Fixed stage 1: always launch segmented backward preprocess whenever score gradients are needed.
         delta: Tensor | None = None
-        delta_block_channel = 0
         if needs_delta:
             preprocess_plan = _resolve_segmented_plan(problem, AttentionPhase.BACKWARD_PREPROCESS, target)
             preprocess_tile = preprocess_plan.tile
             delta = torch.empty_like(lse, dtype=torch.float32)
-            if need_grad_query:
-                delta_block_channel = preprocess_tile.block_channel
-            else:
-                _launch_segmented(
-                    kernel._segmented_pair_bias_attention_backward_preprocess,
-                    preprocess_plan,
-                    query.device,
-                    output,
-                    grad_output,
-                    delta,
-                    query_sample_offsets,
-                    *output.stride(),
-                    *grad_output.stride(),
-                    *delta.stride(),
-                    problem.num_samples,
-                    query.shape[1],
-                    problem.num_heads,
-                    problem.head_size,
-                    preprocess_plan.grid[0],
-                    preprocess_tile.block_query,
-                    preprocess_tile.block_channel,
-                    packed_groups=packed_groups,
-                    separate_group_axes=separate_group_axes,
-                    num_warps=preprocess_tile.num_warps,
-                )
+            _launch_segmented(
+                kernel._segmented_pair_bias_attention_backward_preprocess,
+                preprocess_plan,
+                query.device,
+                output,
+                upstream,
+                delta,
+                query_sample_offsets,
+                *output.stride(),
+                *upstream.stride(),
+                *delta.stride(),
+                problem.num_samples,
+                query.shape[1],
+                problem.num_heads,
+                problem.head_size,
+                preprocess_plan.grid[0],
+                preprocess_tile.block_query,
+                preprocess_tile.block_channel,
+                packed_groups=packed_groups,
+                separate_group_axes=separate_group_axes,
+                num_warps=preprocess_tile.num_warps,
+            )
 
         grad_bias = torch.empty_like(pair_bias) if pair_bias is not None and need_grad_bias else None
-        bias_policy = _pair_bias_backward(target, query, pair_bias)
-        full_bias_gradient = (
-            grad_bias is not None
-            and bias_policy.write_with_query
-            and bias_sample_offsets.ndim == 1
-            and not packed_groups
-            and bias_groups == query.shape[1]
-            and bias_heads == query.shape[2]
-        )
         grad_query: Tensor | None = None
         state_stride = lse.stride() if delta is None else delta.stride()
-        if need_grad_query or full_bias_gradient:
+
+        # Fixed stage 2: segmented backward_query computes grad_query directly in query.dtype.
+        if need_grad_query:
             query_plan = _resolve_segmented_plan(problem, AttentionPhase.BACKWARD_QUERY, target)
             query_tile = query_plan.tile
             query_block_key = query_tile.block_key
             assert query_block_key is not None
-            grad_query = empty_attention_gradient(query, query_tile.block_channel) if need_grad_query else None
+            grad_query = empty_attention_gradient(query)
             query_operands = (
                 query,
                 key,
@@ -522,10 +513,8 @@ def _run_segmented_pair_bias_attention_backward(
                 kernel_bias,
                 lse,
                 tensor_or_placeholder(delta, lse),
-                output,
-                grad_output,
-                tensor_or_placeholder(grad_query, query),
-                tensor_or_placeholder(grad_bias, query),
+                upstream,
+                grad_query,
                 query_sample_offsets,
                 key_sample_offsets,
                 mask_sample_offsets,
@@ -537,10 +526,8 @@ def _run_segmented_pair_bias_attention_backward(
                 *((0, 0, 0) if pair_bias is None else pair_bias.stride()),
                 *lse.stride(),
                 *state_stride,
-                *output.stride(),
-                *grad_output.stride(),
-                *((0, 0, 0, 0) if grad_query is None else grad_query.stride()),
-                *((0, 0, 0) if grad_bias is None else grad_bias.stride()),
+                *upstream.stride(),
+                *grad_query.stride(),
                 problem.num_samples,
                 query.shape[1],
                 problem.num_heads,
@@ -554,12 +541,9 @@ def _run_segmented_pair_bias_attention_backward(
                 query_plan.grid[0],
                 mask_kind,
                 pair_bias is not None,
-                need_grad_query,
-                full_bias_gradient,
                 query_tile.block_query,
                 query_block_key,
                 query_tile.block_channel,
-                delta_block_channel,
                 packed_groups,
                 separate_group_axes,
                 precision,
@@ -577,6 +561,7 @@ def _run_segmented_pair_bias_attention_backward(
                 num_stages=query_tile.num_stages,
             )
 
+        # Fixed stage 3: segmented backward_key_value computes grad_key/grad_value directly in key/value.dtype.
         grad_key: Tensor | None = None
         grad_value: Tensor | None = None
         if need_grad_key or need_grad_value:
@@ -584,8 +569,8 @@ def _run_segmented_pair_bias_attention_backward(
             key_value_tile = key_value_plan.tile
             key_value_block_key = key_value_tile.block_key
             assert key_value_block_key is not None
-            grad_key = empty_attention_gradient(key, key_value_tile.block_channel) if need_grad_key else None
-            grad_value = empty_attention_gradient(value, key_value_tile.block_channel) if need_grad_value else None
+            grad_key = empty_attention_gradient(key) if need_grad_key else None
+            grad_value = empty_attention_gradient(value) if need_grad_value else None
             key_value_operands = (
                 query,
                 key,
@@ -594,7 +579,7 @@ def _run_segmented_pair_bias_attention_backward(
                 kernel_bias,
                 lse,
                 tensor_or_placeholder(delta, lse),
-                grad_output,
+                upstream,
                 tensor_or_placeholder(grad_key, key),
                 tensor_or_placeholder(grad_value, value),
                 query_sample_offsets,
@@ -608,7 +593,7 @@ def _run_segmented_pair_bias_attention_backward(
                 *((0, 0, 0) if pair_bias is None else pair_bias.stride()),
                 *lse.stride(),
                 *state_stride,
-                *grad_output.stride(),
+                *upstream.stride(),
                 *((0, 0, 0, 0) if grad_key is None else grad_key.stride()),
                 *((0, 0, 0, 0) if grad_value is None else grad_value.stride()),
                 problem.num_samples,
@@ -646,7 +631,8 @@ def _run_segmented_pair_bias_attention_backward(
                 num_stages=key_value_tile.num_stages,
             )
 
-        if grad_bias is not None and not full_bias_gradient:
+        # Fixed stage 4: segmented grad_bias computes all pair-bias gradients directly in pair_bias.dtype.
+        if grad_bias is not None:
             assert delta is not None
             assert pair_bias is not None
             grad_bias_plan = _resolve_segmented_plan(problem, AttentionPhase.GRAD_BIAS, target)
@@ -661,7 +647,7 @@ def _run_segmented_pair_bias_attention_backward(
                 pair_bias,
                 lse,
                 delta,
-                grad_output,
+                upstream,
                 grad_bias,
                 query_sample_offsets,
                 key_sample_offsets,
@@ -674,7 +660,7 @@ def _run_segmented_pair_bias_attention_backward(
                 *pair_bias.stride(),
                 *lse.stride(),
                 *delta.stride(),
-                *grad_output.stride(),
+                *upstream.stride(),
                 *grad_bias.stride(),
                 problem.num_samples,
                 query.shape[1],
@@ -708,16 +694,8 @@ def _run_segmented_pair_bias_attention_backward(
             )
 
         return (
-            (
-                attention_score_result(query, contiguous=contiguous, zero=True)
-                if zero_query
-                else cast_attention_gradient(grad_query, query.dtype)
-            ),
-            (
-                attention_score_result(key, contiguous=contiguous, zero=True)
-                if zero_key
-                else cast_attention_gradient(grad_key, key.dtype)
-            ),
-            cast_attention_gradient(grad_value, value.dtype),
+            attention_score_result(query, contiguous=contiguous, zero=True) if zero_query else grad_query,
+            attention_score_result(key, contiguous=contiguous, zero=True) if zero_key else grad_key,
+            grad_value,
             grad_bias,
         )

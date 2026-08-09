@@ -184,6 +184,14 @@ def _transpose_shared_bias(bias: Tensor) -> Tensor:
     return transposed if view is bias else transposed.expand(*bias.shape[:-2], bias.shape[-1], bias.shape[-2])
 
 
+def prepare_attention_bias_transpose(backend: FlashAttentionBackend, query: Tensor, bias: Tensor) -> Tensor | None:
+    policy = backend.bias_backward
+    transpose_shared = DEFAULT_BIAS_BACKWARD.transpose_shared
+    if policy is not None:
+        transpose_shared = policy(cuda_device_caps(bias.device), query, bias).transpose_shared
+    return _transpose_shared_bias(resolve_attention_operand(bias)) if transpose_shared else None
+
+
 def run_attention_forward(
     backend: FlashAttentionBackend,
     query: Tensor,
@@ -199,10 +207,21 @@ def run_attention_forward(
     publish_output: bool = False,
     contiguous_zero_scale: bool = False,
     prepared: PreparedAttention | None = None,
+    validate_only: bool = False,
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
 
     contiguous = contiguous_zero_scale and scale == 0.0
     with attention_launch_context(backend.operator, query.device, "forward"):
+        if validate_only:
+            if prepared is not None or (query.numel() and key.numel()):
+                require_triton_dot_precision(backend.operator, query.dtype, backend.float32_dot, precision)
+                if prepared is None:
+                    problem = backend.bind_problem(query, key, value, mask, bias, bind_launch_strides=False)
+                    _forward_plan(backend, problem, query.device, precision)
+                else:
+                    problem = prepared.problem
+                resolve_scale(problem.head_size, scale)
+            return torch.ones((), device="cpu", dtype=torch.bool), None, None
         if prepared is None and (query.numel() == 0 or key.numel() == 0):
             output = attention_score_result(
                 query, contiguous=contiguous, zero=True, dtype=torch.float32 if keep_float32_output else query.dtype
@@ -325,6 +344,10 @@ def run_attention_backward(
     need_grad_bias: bool,
     contiguous_zero_scale: bool = False,
     prepared: PreparedAttention | None = None,
+    shared_bias_transpose: Tensor | None = None,
+    qkv_out: tuple[Tensor | None, Tensor | None, Tensor | None] = (None, None, None),
+    bias_out: Tensor | None = None,
+    gradient_memory_format: torch.memory_format = torch.preserve_format,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
 
     contiguous = contiguous_zero_scale and scale == 0.0
@@ -483,7 +506,9 @@ def run_attention_backward(
         final_bias = query_writes_bias or (not compact_bias and (independent_bias or bias_value_feature > 0))
         grad_bias_dtype = bias.dtype if bias is not None and final_bias else torch.float32
         grad_bias = None
-        if bias is not None and wants_bias_gradient:
+        if bias_out is not None and query_writes_bias and bias_out.dtype == grad_bias_dtype:
+            grad_bias = bias_out
+        elif bias is not None and wants_bias_gradient:
             grad_bias_shape = tuple(bias.shape)
             if compact_heads and not compact_queries:
                 grad_bias_dtype = bias.dtype
@@ -504,7 +529,13 @@ def run_attention_backward(
             query_grid = _attention_tile_grid(query_plan)
             query_block_key = query_tile.block_key
             assert query_block_key is not None
-            grad_query = empty_attention_gradient(query, query_tile.block_channel) if need_grad_query else None
+            grad_query = (
+                empty_attention_gradient(
+                    query, query_tile.block_channel, out=qkv_out[0], memory_format=gradient_memory_format
+                )
+                if need_grad_query
+                else None
+            )
             grad_query_strides = attention_tensor_strides(
                 problem.tensor_layout, tensor_or_placeholder(grad_query, query)
             )
@@ -593,8 +624,20 @@ def run_attention_backward(
             key_value_grid = _attention_tile_grid(key_value_plan)
             key_value_block_key = key_value_tile.block_key
             assert key_value_block_key is not None
-            grad_key = empty_attention_gradient(key, key_value_tile.block_channel) if need_grad_key else None
-            grad_value = empty_attention_gradient(value, key_value_tile.block_channel) if need_grad_value else None
+            grad_key = (
+                empty_attention_gradient(
+                    key, key_value_tile.block_channel, out=qkv_out[1], memory_format=gradient_memory_format
+                )
+                if need_grad_key
+                else None
+            )
+            grad_value = (
+                empty_attention_gradient(
+                    value, key_value_tile.block_channel, out=qkv_out[2], memory_format=gradient_memory_format
+                )
+                if need_grad_value
+                else None
+            )
             grad_key_strides = attention_tensor_strides(problem.tensor_layout, tensor_or_placeholder(grad_key, key))
             grad_value_strides = attention_tensor_strides(
                 problem.tensor_layout, tensor_or_placeholder(grad_value, value)
@@ -602,7 +645,9 @@ def run_attention_backward(
             bias_transposed = shared_bias and bias_policy.transpose_shared
             if bias_transposed:
                 assert bias is not None
-                key_value_bias = _transpose_shared_bias(bias)
+                key_value_bias = (
+                    _transpose_shared_bias(bias) if shared_bias_transpose is None else shared_bias_transpose
+                )
                 batch_stride, group_stride, head_stride, key_stride, query_stride = attention_bias_strides(
                     key_value_bias
                 )
