@@ -46,3 +46,27 @@ def wrap_nested_channels(reference: NestedTensor, packed: Tensor) -> NestedTenso
         materialize_python_metadata=False,
         mark_dynamic=False,
     )
+
+
+def packed_tail_values(reference: NestedTensor, tail: tuple[int, ...]) -> tuple[Tensor, tuple[int, ...]]:
+    source_tail = reference.packed_dim_order[len(reference.ragged_dims) :]
+    if source_tail == tail:
+        return reference.values(), ()
+    axes = (0, *(source_tail.index(axis) + 1 for axis in tail))
+    return reference.values().permute(axes), tuple(axes.index(axis) for axis in range(len(axes)))
+
+
+def rectangular_values(reference: NestedTensor) -> Tensor:
+    packed = reference.values()
+    order = reference.packed_dim_order
+    axes = tuple(range(len(order)))
+    if order == axes:
+        return packed
+    return packed.permute(0, *(order.index(axis) + 1 for axis in axes))
+
+
+def rectangular_packed_values(reference: NestedTensor, values: Tensor) -> Tensor:
+    order = reference.packed_dim_order
+    if order == tuple(range(len(order))):
+        return values
+    return values.permute(0, *(axis + 1 for axis in order))
