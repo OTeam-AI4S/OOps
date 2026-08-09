@@ -36,14 +36,14 @@ from oops.runtime import (
     cuda_device_caps,
     cuda_device_context,
     empty_contiguous,
-    is_external_fake,
+    is_tracing,
 )
 from oops.runtime.cuda import launch_program_tiles
 
 from . import kernel
 from .profiles import SCHEDULES
 from .profiles.sm89 import BACKWARD_ROW_TILE_TARGETS
-from .schedule import AFFINE_PARTIAL_ROWS_PER_PARTITION, LayerNormPlan, LayerNormProblem, _resolve_backward_launch_tile
+from .schedule import LayerNormPlan, LayerNormProblem, _resolve_backward_launch_tile
 
 _AFFINE_WORKSPACE_BYTES = 128 << 20
 _SUPPORTED_DTYPES = (*STANDARD_FLOAT_DTYPES, torch.float64)
@@ -85,15 +85,22 @@ def supports_layer_norm(
         return True
     if normalized_size == 0:
         return False
-    if torch.compiler.is_compiling() or is_external_fake(input):
+    if is_tracing(input):
         torch._check(input.numel() > 0)
         return True
     return input.numel() > 0
 
 
-def resolve_layer_norm_backward_plan(input: Tensor, *, full_backward: bool = False) -> LayerNormPlan:
+def resolve_layer_norm_backward_plan(
+    input: Tensor,
+    *,
+    full_backward: bool = False,
+    dtype: torch.dtype | None = None,
+) -> LayerNormPlan:
     problem = LayerNormProblem(
-        *_matrix_shape(input), input.dtype, packed_full_backward=full_backward and input.is_contiguous()
+        *_matrix_shape(input),
+        input.dtype if dtype is None else dtype,
+        packed_full_backward=full_backward and input.is_contiguous(),
     )
     return SCHEDULES.resolve_backward(problem, target=cuda_device_caps(input.device))
 
@@ -139,11 +146,11 @@ def _backward(
                 else None
             ),
         )
-    plan = None
-    if need_grad_input or need_grad_weight:
-        plan = resolve_layer_norm_backward_plan(
-            input, full_backward=need_grad_input and need_grad_weight and need_grad_bias and mean is None
-        )
+    plan = resolve_layer_norm_backward_plan(
+        input,
+        full_backward=need_grad_input and need_grad_weight and need_grad_bias and mean is None,
+        dtype=input_dtype,
+    )
     return _run_backward(
         grad_output,
         input,
@@ -157,18 +164,6 @@ def _backward(
         need_grad_bias,
         plan=plan,
     )
-
-
-def _bias_backward(grad_output: Tensor, bias: Tensor, normalized_ndim: int = 1) -> Tensor:
-    if grad_output.numel() == 0:
-        return torch.zeros((1,) * bias.ndim, device=bias.device, dtype=bias.dtype)
-    dims = tuple(range(grad_output.ndim - normalized_ndim))
-    if dims:
-        dtype = torch.promote_types(grad_output.dtype, bias.dtype)
-        gradient = grad_output.sum(dim=dims, dtype=dtype).to(bias.dtype)
-    else:
-        gradient = grad_output.to(dtype=bias.dtype, memory_format=torch.contiguous_format, copy=True)
-    return gradient.reshape(bias.shape)
 
 
 def _run_backward(
@@ -185,9 +180,16 @@ def _run_backward(
     *,
     plan: LayerNormPlan | None,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
-    if need_grad_bias and bias is not None and not (need_grad_input or need_grad_weight):
-        return None, None, _bias_backward(grad_output, bias)
-    assert plan is not None
+    if not (need_grad_input or (need_grad_weight and weight is not None) or (need_grad_bias and bias is not None)):
+        return None, None, None
+    resolved_plan = (
+        resolve_layer_norm_backward_plan(
+            input,
+            full_backward=need_grad_input and need_grad_weight and need_grad_bias and mean is None,
+        )
+        if plan is None
+        else plan
+    )
     grad_input = torch.empty(input.shape, device=input.device, dtype=input.dtype) if need_grad_input else None
     grad_weight = (
         torch.empty(weight.shape, device=weight.device, dtype=weight.dtype)
@@ -208,7 +210,7 @@ def _run_backward(
         grad_input,
         need_grad_weight,
         need_grad_bias,
-        plan=plan,
+        plan=resolved_plan,
         grad_weight=grad_weight,
         grad_bias=grad_bias,
     )
@@ -237,20 +239,24 @@ def triton_layer_norm_backward_into(
 ) -> tuple[Tensor | None, Tensor | None]:
     r"""Write requested VJPs into caller storage, allocating missing affine outputs in the accumulation dtype.
 
-    grad_input is contiguous, matches input shape/device/dtype, and does not alias
-    inputs; None omits that VJP. The plan describes the rows. Statistics are both
+    grad_input is contiguous and matches input shape/device/dtype. It may be exactly
+    the same contiguous tensor as the upstream gradient, but must not otherwise alias
+    inputs. None omits that VJP. The plan describes the rows. Statistics are both
     supplied or both absent. Affine destinations are contiguous feature vectors
     on the input device and round the sum to their storage dtype.
     Unrequested affine VJPs are None.
     """
     with cuda_device_context(input.device):
-        grad_is_scalar = not grad_output.is_contiguous() and all(
+        overwrite_upstream = grad_input is grad_output
+        if overwrite_upstream:
+            assert grad_output.is_contiguous() and not grad_output.is_neg()
+        upstream_is_scalar = not grad_output.is_contiguous() and all(
             extent == 1 or stride == 0 for extent, stride in zip(grad_output.shape, grad_output.stride(), strict=True)
         )
-        if grad_is_scalar:
-            grad_output, grad_row_map = grad_output.as_strided((), ()).resolve_neg(), _PACKED_ROWS
+        if upstream_is_scalar:
+            upstream, upstream_row_map = grad_output.as_strided((), ()).resolve_neg(), _PACKED_ROWS
         else:
-            grad_output, grad_row_map = _row_addressing(grad_output, strided_columns=True, multi_axis=True)
+            upstream, upstream_row_map = _row_addressing(grad_output, strided_columns=True, multi_axis=True)
         need_grad_input = grad_input is not None
         weight_layout = (weight.stride(-1), weight.is_neg()) if need_grad_input and weight is not None else (1, False)
         mean = None if mean is None else mean.resolve_neg().contiguous()
@@ -271,13 +277,14 @@ def triton_layer_norm_backward_into(
         num_rows, num_columns = _matrix_shape(input)
         accumulator_dtype = torch.float64 if grad_output.dtype == torch.float64 else torch.float32
         affine_inputs = int(need_grad_weight) + int(need_grad_bias)
-        num_blocks = plan.grid[0]
-        blocks_per_wave = min(num_blocks, CUDA_MAX_GRID_X)
+        total_blocks = plan.grid[0]
+        launch_blocks = min(total_blocks, CUDA_MAX_GRID_X)
         if affine_inputs:
             block_bytes = affine_inputs * num_columns * accumulator_dtype.itemsize
-            blocks_per_wave = min(blocks_per_wave, max(1, _AFFINE_WORKSPACE_BYTES // block_bytes))
+            max_workspace_blocks = max(1, _AFFINE_WORKSPACE_BYTES // block_bytes)
+            launch_blocks = min(launch_blocks, max_workspace_blocks, plan.max_affine_blocks)
         grad_affine_partial = (
-            torch.empty((affine_inputs, blocks_per_wave, num_columns), device=input.device, dtype=accumulator_dtype)
+            torch.empty((affine_inputs, launch_blocks, num_columns), device=input.device, dtype=accumulator_dtype)
             if affine_inputs
             else input
         )
@@ -312,55 +319,53 @@ def triton_layer_norm_backward_into(
             if need_grad_bias
             else None
         )
-        multiple_waves = num_blocks > blocks_per_wave
-        accumulated_weight = grad_weight
-        accumulated_bias = grad_bias
-        if multiple_waves:
-            if grad_weight is not None:
-                accumulated_weight = torch.empty_like(grad_weight, dtype=accumulator_dtype)
-            if grad_bias is not None:
-                accumulated_bias = torch.empty_like(grad_bias, dtype=accumulator_dtype)
-        for block_start in range(0, num_blocks, blocks_per_wave):
-            wave_blocks = min(blocks_per_wave, num_blocks - block_start)
-            kernel._layer_norm_backward[(wave_blocks,)](
-                grad_output,
-                input,
-                weight_pointer,
-                mean_pointer,
-                rstd_pointer,
-                input if grad_input is None else grad_input,
+
+        kernel._layer_norm_backward[(launch_blocks,)](
+            upstream,
+            input,
+            weight_pointer,
+            mean_pointer,
+            rstd_pointer,
+            input if grad_input is None else grad_input,
+            grad_affine_partial,
+            total_blocks,
+            num_rows,
+            num_columns,
+            *row_map,
+            *upstream_row_map,
+            has_weight,
+            has_stats,
+            need_grad_input,
+            need_grad_weight,
+            need_grad_bias,
+            _layer_norm_epsilon(eps, accumulator_dtype),
+            plan.block_rows,
+            plan.block_columns,
+            rows_per_tile,
+            upstream_is_scalar=upstream_is_scalar,
+            input_column_stride=input.stride(-1),
+            upstream_column_stride=1 if upstream_is_scalar else upstream.stride(-1),
+            weight_layout=weight_layout,
+            overwrite_upstream=overwrite_upstream,
+            num_warps=num_warps,
+        )
+
+        if affine_inputs:
+            column_blocks = _ceil_div(num_columns, plan.reduce_block_columns)
+            kernel._layer_norm_affine_backward_reduce.run(
                 grad_affine_partial,
-                block_start,
-                num_rows,
+                grad_affine_partial if grad_weight is None else grad_weight,
+                grad_affine_partial if grad_bias is None else grad_bias,
+                launch_blocks,
                 num_columns,
-                *row_map,
-                *grad_row_map,
-                has_weight,
-                has_stats,
-                need_grad_input,
                 need_grad_weight,
                 need_grad_bias,
-                _layer_norm_epsilon(eps, accumulator_dtype),
-                plan.block_rows,
-                plan.block_columns,
-                rows_per_tile,
-                grad_is_scalar=grad_is_scalar,
-                input_column_stride=input.stride(-1),
-                grad_column_stride=1 if grad_is_scalar else grad_output.stride(-1),
-                weight_layout=weight_layout,
-                num_warps=num_warps,
+                plan.reduce_block_rows,
+                plan.reduce_block_columns,
+                grid=(column_blocks,),
+                warmup=False,
+                num_warps=plan.reduce_num_warps,
             )
-
-            if affine_inputs:
-                last_wave = block_start + wave_blocks == num_blocks
-                _reduce_affine_wave(
-                    grad_affine_partial,
-                    wave_blocks,
-                    grad_weight if last_wave else accumulated_weight,
-                    grad_bias if last_wave else accumulated_bias,
-                    None if block_start == 0 else accumulated_weight,
-                    None if block_start == 0 else accumulated_bias,
-                )
         return grad_weight, grad_bias
 
 
@@ -370,13 +375,17 @@ def _layer_norm_forward_into(
     bias: Tensor | None,
     output: Tensor,
     eps: float,
+    *,
+    output_columns: int | None = None,
 ) -> None:
     r"""Write LayerNorm into caller-owned contiguous output storage.
 
     Input is admitted CUDA storage, normalized over its final dimension.
-    Affine tensors are feature vectors. Output matches input shape and device.
-    Its dtype matches the input or is FP16/BF16 for FP32 input. Output must not
-    alias inputs. This executor creates no autograd node.
+    Affine tensors are feature vectors. Output matches the input device and
+    prefix shape. Set ``output_columns`` for a larger physical final dimension.
+    Columns beyond the normalization extent are zero. Output dtype matches the
+    input or is FP16/BF16 for FP32 input. Output must not alias inputs.
+    This executor creates no autograd node.
     """
     if input.numel() == 0:
         return
@@ -385,11 +394,13 @@ def _layer_norm_forward_into(
         bias_layout = (bias.stride(-1), bias.is_neg()) if bias is not None else (1, False)
         has_weight, has_bias = weight is not None, bias is not None
         input, row_map = _row_addressing(input, strided_columns=True, multi_axis=True)
-        # input is an inert pointer for absent affine parameters.
         weight = input if weight is None else weight
         bias = input if bias is None else bias
         num_rows, num_columns = _matrix_shape(input)
-        plan = SCHEDULES.resolve_forward(LayerNormProblem(num_rows, num_columns, input.dtype))
+        plan = SCHEDULES.resolve_forward(
+            LayerNormProblem(num_rows, num_columns, input.dtype),
+            target=cuda_device_caps(input.device),
+        )
         launch_program_tiles(
             kernel._layer_norm_forward,
             plan.grid[0],
@@ -405,71 +416,12 @@ def _layer_norm_forward_into(
             has_bias,
             plan.block_rows,
             plan.block_columns,
+            num_columns if output_columns is None else output_columns,
             input_column_stride=input.stride(-1),
             weight_layout=weight_layout,
             bias_layout=bias_layout,
             num_warps=plan.num_warps,
         )
-
-
-def _reduce_affine_wave(
-    partials: Tensor,
-    blocks: int,
-    grad_weight: Tensor | None,
-    grad_bias: Tensor | None,
-    previous_weight: Tensor | None,
-    previous_bias: Tensor | None,
-) -> None:
-    need_weight = grad_weight is not None
-    need_bias = grad_bias is not None
-    channels = partials.shape[-1]
-    column_blocks = _ceil_div(channels, 16)
-    partitions = min(
-        _ceil_div(blocks, AFFINE_PARTIAL_ROWS_PER_PARTITION),
-        _ceil_div(256, column_blocks),
-    )
-    if partitions > 1:
-        reduced = torch.empty(
-            (int(need_weight) + int(need_bias), partitions, channels), device=partials.device, dtype=partials.dtype
-        )
-        kernel._layer_norm_affine_backward_reduce.run(
-            partials,
-            reduced[0] if need_weight else partials,
-            reduced[int(need_weight)] if need_bias else partials,
-            partials,
-            partials,
-            blocks,
-            channels,
-            need_weight,
-            need_bias,
-            False,
-            64,
-            16,
-            _ceil_div(blocks, partitions * 64) * 64,
-            grid=(column_blocks, partitions),
-            warmup=False,
-            num_warps=2,
-        )
-        partials = reduced
-        blocks = partitions
-    kernel._layer_norm_affine_backward_reduce.run(
-        partials,
-        partials if grad_weight is None else grad_weight,
-        partials if grad_bias is None else grad_bias,
-        partials if previous_weight is None else previous_weight,
-        partials if previous_bias is None else previous_bias,
-        blocks,
-        channels,
-        need_weight,
-        need_bias,
-        previous_weight is not None or previous_bias is not None,
-        64,
-        16,
-        _ceil_div(blocks, 64) * 64,
-        grid=(column_blocks, 1),
-        warmup=False,
-        num_warps=2,
-    )
 
 
 def _validate_layer_norm_backward_input(

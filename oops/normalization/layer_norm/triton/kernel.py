@@ -65,12 +65,12 @@ def _load_affine(ptr, columns, mask, other: tl.constexpr, layout: tl.constexpr):
 
 @triton.jit
 def _grad_normalized(
-    grad, weight_ptr, columns, num_columns: tl.constexpr, has_weight: tl.constexpr, weight_layout: tl.constexpr
+    upstream, weight_ptr, columns, num_columns: tl.constexpr, has_weight: tl.constexpr, weight_layout: tl.constexpr
 ):
     if has_weight:
-        weight = _load_affine(weight_ptr, columns, columns < num_columns, 1.0, weight_layout).to(grad.dtype)
-        return grad * weight[None, :]
-    return grad
+        weight = _load_affine(weight_ptr, columns, columns < num_columns, 1.0, weight_layout).to(upstream.dtype)
+        return upstream * weight[None, :]
+    return upstream
 
 
 @triton.jit
@@ -100,16 +100,16 @@ def _row_state(
     mask,
     num_columns: tl.constexpr,
     eps,
-    grad_output_ptr=None,
-    grad_bases=None,
+    upstream_ptr=None,
+    upstream_bases=None,
     grad=None,
     weight_ptr=None,
     has_weight: tl.constexpr = False,
     supplied_mean=None,
     supplied_rstd=None,
-    grad_scalar=None,
+    upstream_scalar=None,
     input_column_stride: tl.constexpr = 1,
-    grad_column_stride: tl.constexpr = 1,
+    upstream_column_stride: tl.constexpr = 1,
     weight_layout: tl.constexpr = (1, False),
 ):
     block_columns: tl.constexpr = columns.shape[0]
@@ -119,7 +119,6 @@ def _row_state(
     if compute_stats:
         origin, mean, centered, variance = _tile_statistics(hidden, columns < num_columns, count)
     else:
-        # Native LayerNorm supplies an absolute mean.
         origin = tl.full(row_mask.shape, 0, hidden.dtype)
         mean = supplied_mean
         centered = tl.where(mask, hidden - mean[:, None], 0.0)
@@ -138,7 +137,6 @@ def _row_state(
                 local_origin, local_mean, tile_centered, local_variance = _tile_statistics(
                     tile, tile_columns < num_columns, tile_count
                 )
-                # Express both means relative to the origin of the merged row.
                 merged = _row_origin(tl.minimum(origin, local_origin), tl.maximum(origin, local_origin))
                 mean += origin - merged
                 local_mean += local_origin - merged
@@ -151,22 +149,26 @@ def _row_state(
                 next_mean = mean
                 tile_centered = tl.where(tile_mask, tile - mean[:, None], 0.0)
             if need_gradient:
-                upstream, _ = _read_tile(
-                    grad_output_ptr, grad_bases, tile_columns, row_mask, num_columns, grad_scalar, grad_column_stride
+                upstream_tile, _ = _read_tile(
+                    upstream_ptr,
+                    upstream_bases,
+                    tile_columns,
+                    row_mask,
+                    num_columns,
+                    upstream_scalar,
+                    upstream_column_stride,
                 )
                 local_grad = _grad_normalized(
-                    upstream, weight_ptr, tile_columns, num_columns, has_weight, weight_layout
+                    upstream_tile, weight_ptr, tile_columns, num_columns, has_weight, weight_layout
                 )
                 local_sum = tl.sum(local_grad, axis=1)
                 projection += tl.sum(local_grad * tile_centered, axis=1)
                 if compute_stats:
-                    # Recenter each weighted sum about the merged mean.
                     projection += grad_sum * (mean - next_mean) + local_sum * (local_mean - next_mean)
                 grad_sum += local_sum
             mean = next_mean
     rstd = tl.rsqrt(variance + eps) if compute_stats else supplied_rstd
     if need_gradient:
-        # Round the mean before subtraction to avoid amplifying a reciprocal error by rstd.
         grad_mean = divide_rn(grad_sum, num_columns)
         grad_projection = (projection / num_columns) * rstd
     return (origin, mean, rstd), grad_mean, grad_projection
@@ -221,6 +223,8 @@ def _store_forward_tile(
     num_columns: tl.constexpr,
     has_weight: tl.constexpr,
     has_bias: tl.constexpr,
+    row_mask,
+    output_columns: tl.constexpr,
     weight_layout: tl.constexpr,
     bias_layout: tl.constexpr,
 ):
@@ -231,7 +235,10 @@ def _store_forward_tile(
     if has_bias:
         bias = _load_affine(bias_ptr, columns, column_mask, 0.0, bias_layout).to(normalized.dtype)
         normalized += bias[None, :]
-    tl.store(output_ptr + rows[:, None] * num_columns + columns[None, :], normalized, mask=mask)
+    if output_columns != num_columns:
+        normalized = tl.where(column_mask[None, :], normalized, 0.0)
+        mask = row_mask[:, None] & (columns < output_columns)[None, :]
+    tl.store(output_ptr + rows[:, None] * output_columns + columns[None, :], normalized, mask=mask)
 
 
 @triton.jit
@@ -253,6 +260,7 @@ def _layer_norm_forward(
     has_bias: tl.constexpr,
     block_rows: tl.constexpr,
     block_columns: tl.constexpr,
+    output_columns: tl.constexpr,
     input_column_stride: tl.constexpr = 1,
     weight_layout: tl.constexpr = (1, False),
     bias_layout: tl.constexpr = (1, False),
@@ -280,10 +288,12 @@ def _layer_norm_forward(
         num_columns,
         has_weight,
         has_bias,
+        row_mask,
+        output_columns,
         weight_layout,
         bias_layout,
     )
-    for start in range(block_columns, tile_loop_bound(num_columns, block_columns), block_columns):
+    for start in range(block_columns, tile_loop_bound(output_columns, block_columns), block_columns):
         tile_columns = tl.cast(start, tl.int64) + columns
         tile, tile_mask = _read_tile(
             input_ptr, bases, tile_columns, row_mask, num_columns, column_stride=input_column_stride
@@ -299,6 +309,8 @@ def _layer_norm_forward(
             num_columns,
             has_weight,
             has_bias,
+            row_mask,
+            output_columns,
             weight_layout,
             bias_layout,
         )
@@ -319,28 +331,31 @@ def _store_affine_tile(
     num_columns: tl.constexpr,
     need_weight: tl.constexpr,
     need_bias: tl.constexpr,
+    accumulate=False,
 ):
     mask = columns < num_columns
     partial_ptr += block * num_columns + columns
     if need_weight:
         update = tl.sum(weight_partial, axis=0)
+        update = tl.where(accumulate, tl.load(partial_ptr, mask=mask, other=0.0) + update, update)
         tl.store(partial_ptr, update, mask=mask)
     if need_bias:
         partial_ptr += need_weight * tl.num_programs(0).to(tl.int64) * num_columns
         update = tl.sum(bias_partial, axis=0)
+        update = tl.where(accumulate, tl.load(partial_ptr, mask=mask, other=0.0) + update, update)
         tl.store(partial_ptr, update, mask=mask)
 
 
 @triton.jit
 def _layer_norm_backward(
-    grad_output_ptr,
+    upstream_ptr,
     input_ptr,
     weight_ptr,
     mean_ptr,
     rstd_ptr,
     grad_input_ptr,
     grad_affine_partial_ptr,
-    block_start,
+    total_blocks,
     num_rows,
     num_columns: tl.constexpr,
     strided_rows: tl.constexpr,
@@ -349,12 +364,12 @@ def _layer_norm_backward(
     outer_stride,
     row_shape,
     row_strides,
-    strided_grad_rows: tl.constexpr,
-    grad_inner_rows,
-    grad_inner_stride,
-    grad_outer_stride,
-    grad_row_shape,
-    grad_row_strides,
+    strided_upstream_rows: tl.constexpr,
+    upstream_inner_rows,
+    upstream_inner_stride,
+    upstream_outer_stride,
+    upstream_row_shape,
+    upstream_row_strides,
     has_weight: tl.constexpr,
     has_stats: tl.constexpr,
     need_grad_input: tl.constexpr,
@@ -364,116 +379,139 @@ def _layer_norm_backward(
     block_rows: tl.constexpr,
     block_columns: tl.constexpr,
     rows_per_tile: tl.constexpr,
-    grad_is_scalar: tl.constexpr = False,
+    upstream_is_scalar: tl.constexpr = False,
     input_column_stride: tl.constexpr = 1,
-    grad_column_stride: tl.constexpr = 1,
+    upstream_column_stride: tl.constexpr = 1,
     weight_layout: tl.constexpr = (1, False),
+    overwrite_upstream: tl.constexpr = False,
 ) -> None:
-    block = tl.program_id(0).to(tl.int64)
+    if overwrite_upstream:
+        grad_input_ptr = upstream_ptr
+    pid = tl.program_id(0).to(tl.int64)
+    programs = tl.num_programs(0).to(tl.int64)
     local_rows = tl.arange(0, rows_per_tile)
     columns = tl.arange(0, block_columns)
-    dtype: tl.constexpr = tl.float64 if grad_output_ptr.dtype.element_ty == tl.float64 else tl.float32
-    grad_scalar = tl.load(grad_output_ptr).to(dtype) if grad_is_scalar else None
+    dtype: tl.constexpr = tl.float64 if upstream_ptr.dtype.element_ty == tl.float64 else tl.float32
+    upstream_scalar = tl.load(upstream_ptr).to(dtype) if upstream_is_scalar else None
     weight_partial = tl.zeros((rows_per_tile, block_columns), dtype) if need_grad_weight else None
     bias_partial = tl.zeros((rows_per_tile, block_columns), dtype) if need_grad_bias else None
 
-    for row_start in range(0, block_rows, rows_per_tile):
-        rows = (block_start + block) * block_rows + row_start + local_rows
-        row_mask = rows < num_rows
-        dx_bases = rows * num_columns
-        grad_bases = dx_bases
-        if strided_grad_rows:
-            grad_bases = _row_bases(
-                rows,
-                num_columns,
-                True,
-                grad_inner_rows,
-                grad_inner_stride,
-                grad_outer_stride,
-                grad_row_shape,
-                grad_row_strides,
-            )
-        grad_output, mask = _read_tile(
-            grad_output_ptr, grad_bases, columns, row_mask, num_columns, grad_scalar, grad_column_stride
-        )
-        if need_grad_input or need_grad_weight:
-            bases = _row_bases(
-                rows, num_columns, strided_rows, inner_rows, inner_stride, outer_stride, row_shape, row_strides
-            )
-            hidden, _ = _read_tile(input_ptr, bases, columns, row_mask, num_columns, column_stride=input_column_stride)
-            supplied_mean = tl.load(mean_ptr + rows, mask=row_mask, other=0.0).to(dtype) if has_stats else None
-            supplied_rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0).to(dtype) if has_stats else None
-            grad = (
-                _grad_normalized(grad_output, weight_ptr, columns, num_columns, has_weight, weight_layout)
-                if need_grad_input
-                else None
-            )
-            state, grad_mean, grad_projection = _row_state(
-                input_ptr,
-                bases,
-                row_mask,
+    for block in range(pid, tl.cast(total_blocks, tl.int64), programs):
+        for row_start in range(0, block_rows, rows_per_tile):
+            rows = block * block_rows + row_start + local_rows
+            row_mask = rows < num_rows
+            dx_bases = rows * num_columns
+            upstream_bases = dx_bases
+            if strided_upstream_rows:
+                upstream_bases = _row_bases(
+                    rows,
+                    num_columns,
+                    True,
+                    upstream_inner_rows,
+                    upstream_inner_stride,
+                    upstream_outer_stride,
+                    upstream_row_shape,
+                    upstream_row_strides,
+                )
+            upstream, mask = _read_tile(
+                upstream_ptr,
+                upstream_bases,
                 columns,
-                hidden,
-                mask,
+                row_mask,
                 num_columns,
-                eps,
-                grad_output_ptr,
-                grad_bases,
-                grad,
-                weight_ptr,
-                has_weight,
-                supplied_mean,
-                supplied_rstd,
-                grad_scalar,
-                input_column_stride,
-                grad_column_stride,
-                weight_layout,
-            )
-            rstd = state[2]
-            normalized = tl.where(mask, _layer_norm_value(hidden, state), 0.0)
-        if need_grad_input:
-            grad_input = _input_gradient(grad, normalized, rstd, grad_mean, grad_projection)
-            tl.store(grad_input_ptr + dx_bases[:, None] + columns[None, :], grad_input, mask=mask)
-        if need_grad_weight:
-            weight_partial += grad_output * normalized
-        if need_grad_bias:
-            bias_partial += grad_output
-
-        for start in range(block_columns, tile_loop_bound(num_columns, block_columns), block_columns):
-            tile_columns = tl.cast(start, tl.int64) + columns
-            upstream, tile_mask = _read_tile(
-                grad_output_ptr, grad_bases, tile_columns, row_mask, num_columns, grad_scalar, grad_column_stride
+                upstream_scalar,
+                upstream_column_stride,
             )
             if need_grad_input or need_grad_weight:
-                tile, _ = _read_tile(
-                    input_ptr, bases, tile_columns, row_mask, num_columns, column_stride=input_column_stride
+                bases = _row_bases(
+                    rows, num_columns, strided_rows, inner_rows, inner_stride, outer_stride, row_shape, row_strides
                 )
-                tile_normalized = tl.where(tile_mask, _layer_norm_value(tile, state), 0.0)
-            if need_grad_input:
-                tile_grad = _grad_normalized(upstream, weight_ptr, tile_columns, num_columns, has_weight, weight_layout)
-                tile_dx = _input_gradient(tile_grad, tile_normalized, rstd, grad_mean, grad_projection)
-                tl.store(grad_input_ptr + dx_bases[:, None] + tile_columns[None, :], tile_dx, mask=tile_mask)
-            if need_grad_weight or need_grad_bias:
-                _store_affine_tile(
-                    grad_affine_partial_ptr,
-                    block,
-                    tile_columns,
-                    upstream * tile_normalized if need_grad_weight else None,
-                    upstream,
+                hidden, _ = _read_tile(
+                    input_ptr, bases, columns, row_mask, num_columns, column_stride=input_column_stride
+                )
+                supplied_mean = tl.load(mean_ptr + rows, mask=row_mask, other=0.0).to(dtype) if has_stats else None
+                supplied_rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0).to(dtype) if has_stats else None
+                grad = (
+                    _grad_normalized(upstream, weight_ptr, columns, num_columns, has_weight, weight_layout)
+                    if need_grad_input
+                    else None
+                )
+                state, grad_mean, grad_projection = _row_state(
+                    input_ptr,
+                    bases,
+                    row_mask,
+                    columns,
+                    hidden,
+                    mask,
                     num_columns,
-                    need_grad_weight,
-                    need_grad_bias,
+                    eps,
+                    upstream_ptr,
+                    upstream_bases,
+                    grad,
+                    weight_ptr,
+                    has_weight,
+                    supplied_mean,
+                    supplied_rstd,
+                    upstream_scalar,
+                    input_column_stride,
+                    upstream_column_stride,
+                    weight_layout,
                 )
+                rstd = state[2]
+                normalized = tl.where(mask, _layer_norm_value(hidden, state), 0.0)
+            if need_grad_input:
+                grad_input = _input_gradient(grad, normalized, rstd, grad_mean, grad_projection)
+                tl.store(grad_input_ptr + dx_bases[:, None] + columns[None, :], grad_input, mask=mask)
+            if need_grad_weight:
+                weight_partial += upstream * normalized
+            if need_grad_bias:
+                bias_partial += upstream
+
+            for start in range(block_columns, tile_loop_bound(num_columns, block_columns), block_columns):
+                tile_columns = tl.cast(start, tl.int64) + columns
+                upstream_tile, tile_mask = _read_tile(
+                    upstream_ptr,
+                    upstream_bases,
+                    tile_columns,
+                    row_mask,
+                    num_columns,
+                    upstream_scalar,
+                    upstream_column_stride,
+                )
+                if need_grad_input or need_grad_weight:
+                    tile, _ = _read_tile(
+                        input_ptr, bases, tile_columns, row_mask, num_columns, column_stride=input_column_stride
+                    )
+                    tile_normalized = tl.where(tile_mask, _layer_norm_value(tile, state), 0.0)
+                if need_grad_input:
+                    tile_grad = _grad_normalized(
+                        upstream_tile, weight_ptr, tile_columns, num_columns, has_weight, weight_layout
+                    )
+                    tile_dx = _input_gradient(tile_grad, tile_normalized, rstd, grad_mean, grad_projection)
+                    tl.store(grad_input_ptr + dx_bases[:, None] + tile_columns[None, :], tile_dx, mask=tile_mask)
+                if need_grad_weight or need_grad_bias:
+                    _store_affine_tile(
+                        grad_affine_partial_ptr,
+                        pid,
+                        tile_columns,
+                        upstream_tile * tile_normalized if need_grad_weight else None,
+                        upstream_tile,
+                        num_columns,
+                        need_grad_weight,
+                        need_grad_bias,
+                        block > pid,
+                    )
 
     _store_affine_tile(
         grad_affine_partial_ptr,
-        block,
+        pid,
         columns,
         weight_partial,
         bias_partial,
         num_columns,
         need_grad_weight,
         need_grad_bias,
+        False,
     )
 
 
@@ -482,51 +520,33 @@ def _layer_norm_affine_backward_reduce(
     affine_partials_ptr,
     grad_weight_ptr,
     grad_bias_ptr,
-    previous_weight_ptr,
-    previous_bias_ptr,
     num_blocks,
     num_columns: tl.constexpr,
     need_weight: tl.constexpr,
     need_bias: tl.constexpr,
-    has_previous: tl.constexpr,
     block_rows: tl.constexpr,
     block_columns: tl.constexpr,
-    rows_per_program: tl.constexpr,
 ):
     columns = tl.program_id(0).to(tl.int64) * block_columns + tl.arange(0, block_columns)
-    partition = tl.program_id(1).to(tl.int64)
-    rows = tl.arange(0, block_rows)
+    rows = tl.arange(0, block_rows).to(tl.int64)
+    limit = tl.cast(num_blocks, tl.int64)
     if need_weight:
         weight_accumulator = tl.zeros((block_rows, block_columns), affine_partials_ptr.dtype.element_ty)
     if need_bias:
         bias_accumulator = tl.zeros((block_rows, block_columns), affine_partials_ptr.dtype.element_ty)
-    for begin in range(partition * rows_per_program, (partition + 1) * rows_per_program, block_rows):
+    for begin in range(0, limit, block_rows):
         partial_rows = begin + rows
         offsets = partial_rows[:, None] * num_columns + columns[None, :]
-        mask = (partial_rows < num_blocks)[:, None] & (columns < num_columns)[None, :]
+        mask = (partial_rows < limit)[:, None] & (columns < num_columns)[None, :]
         if need_weight:
             weight_accumulator += tl.load(affine_partials_ptr + offsets, mask=mask, other=0)
         if need_bias:
             bias_accumulator += tl.load(
-                affine_partials_ptr + offsets + need_weight * tl.cast(num_blocks, tl.int64) * num_columns,
+                affine_partials_ptr + offsets + need_weight * limit * num_columns,
                 mask=mask,
                 other=0,
             )
     if need_weight:
-        weight_sum = tl.sum(weight_accumulator, 0)
-        if has_previous:
-            weight_sum += tl.load(previous_weight_ptr + columns, columns < num_columns, 0)
-        tl.store(
-            grad_weight_ptr + partition * num_columns + columns,
-            weight_sum,
-            mask=columns < num_columns,
-        )
+        tl.store(grad_weight_ptr + columns, tl.sum(weight_accumulator, 0), mask=columns < num_columns)
     if need_bias:
-        bias_sum = tl.sum(bias_accumulator, 0)
-        if has_previous:
-            bias_sum += tl.load(previous_bias_ptr + columns, columns < num_columns, 0)
-        tl.store(
-            grad_bias_ptr + partition * num_columns + columns,
-            bias_sum,
-            mask=columns < num_columns,
-        )
+        tl.store(grad_bias_ptr + columns, tl.sum(bias_accumulator, 0), mask=columns < num_columns)
