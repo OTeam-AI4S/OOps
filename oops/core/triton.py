@@ -102,5 +102,4 @@ def tile_loop_bound(size: tl.constexpr, block_size: tl.constexpr):
 @triton.jit
 def centered_variance(centered, count):
     r"""Masked lanes in centered must be zero."""
-
     return tl.sum(centered * centered, axis=1) / count

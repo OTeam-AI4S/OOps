@@ -74,6 +74,13 @@ def needs_capture_safe_copy(anchor: Tensor) -> bool:
         return torch.cuda.is_current_stream_capturing()
 
 
+def copy_cpu_geometry_to_cuda_impl(table: Tensor, device: torch.device) -> Tensor:
+    with cuda_device_context(device):
+        if torch.cuda.is_current_stream_capturing():
+            return copy_captured_metadata(table, device)
+        return table.to(device=device, memory_format=torch.contiguous_format)
+
+
 @torch.library.custom_op(
     "oops::_copy_cpu_geometry_to_cuda",
     mutates_args=(),
@@ -81,10 +88,7 @@ def needs_capture_safe_copy(anchor: Tensor) -> bool:
     schema="(Tensor table, Device device) -> Tensor",
 )
 def copy_cpu_geometry_to_cuda(table: Tensor, device: torch.device) -> Tensor:
-    with cuda_device_context(device):
-        if torch.cuda.is_current_stream_capturing():
-            return copy_captured_metadata(table, device)
-        return table.to(device=device, memory_format=torch.contiguous_format)
+    return copy_cpu_geometry_to_cuda_impl(table, device)
 
 
 @copy_cpu_geometry_to_cuda.register_fake

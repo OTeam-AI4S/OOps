@@ -25,6 +25,7 @@ from ._edition import _warn_internal_users
 from ._errors import OOpsUnsupportedError
 from ._version import __version__
 from .feedforward.transition.transition import transition
+from .msa.outer_product_mean.outer_product_mean import outer_product_mean
 from .normalization.adaptive_layer_norm.adaptive_layer_norm import adaptive_layer_norm
 from .normalization.layer_norm.layer_norm import layer_norm
 from .pair.factorized_linear.factorized_linear import factorized_linear
@@ -39,5 +40,6 @@ __all__ = [
     "factorized_linear",
     "layer_norm",
     "norm_projection",
+    "outer_product_mean",
     "transition",
 ]
