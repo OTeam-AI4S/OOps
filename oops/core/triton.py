@@ -26,5 +26,47 @@ import triton.language as tl
 
 
 @triton.jit
+def negate_float_bits(value):
+    # Match a logical negative view, including signed zero and subnormals.
+    width: tl.constexpr = value.dtype.primitive_bitwidth
+    integer: tl.constexpr = tl.uint16 if width == 16 else tl.uint32 if width == 32 else tl.uint64
+    sign = tl.full((), 1 << (width - 1), integer)
+    bits = value.to(integer, bitcast=True) ^ sign
+    return bits.to(value.dtype, bitcast=True)
+
+
+@triton.jit
 def maximum_nan(left, right):
     return tl.maximum(left, right, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
+def divide_rn(numerator, denominator):
+    if numerator.dtype == tl.float32:
+        return tl.div_rn(numerator, denominator)
+    return numerator / denominator
+
+
+@triton.jit
+def tile_loop_bound(size: tl.constexpr, block_size: tl.constexpr):
+    # Include the increment after the last partial tile in the induction width.
+    index_type: tl.constexpr = tl.int64 if size > (1 << 31) - block_size else tl.int32
+    return tl.cast(size, index_type)
+
+
+@triton.jit
+def row_offset(row, shape, strides):
+    offset = tl.full(row.shape, 0, tl.int64)
+    for axis in tl.static_range(len(shape) - 1, 0, -1):
+        offset += (row % shape[axis]) * strides[axis]
+        row //= shape[axis]
+    if len(shape):
+        offset += row * strides[0]
+    return offset
+
+
+@triton.jit
+def centered_variance(centered, count):
+    r"""Masked lanes in centered must be zero."""
+
+    return tl.sum(centered * centered, axis=1) / count

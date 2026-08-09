@@ -36,6 +36,21 @@ CUDA_MAX_GRID_YZ = (1 << 16) - 1
 INT32_MAX = (1 << 31) - 1
 
 
+def launch_program_tiles(kernel_entry, programs: int, *args, grid_tail: tuple[int, ...] = (), **kwargs) -> None:
+    r"""Run disjoint pages along grid X while preserving the other launch axes."""
+    if 0 < programs <= CUDA_MAX_GRID_X:
+        kernel_entry.run(*args, grid=(programs, *grid_tail), program_start=None, warmup=False, **kwargs)
+        return
+    for start in range(0, programs, CUDA_MAX_GRID_X):
+        kernel_entry.run(
+            *args,
+            program_start=start,
+            grid=(min(programs - start, CUDA_MAX_GRID_X), *grid_tail),
+            warmup=False,
+            **kwargs,
+        )
+
+
 def cuda_device_context(device: torch.device) -> AbstractContextManager[None]:
     r"""Run CUDA launches on the operand device and restore the caller's device."""
 
