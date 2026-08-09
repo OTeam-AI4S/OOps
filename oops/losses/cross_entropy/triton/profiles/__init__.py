@@ -25,12 +25,29 @@ from functools import lru_cache
 
 from oops.core import TargetDescriptor, select_launch_config, target_delta_changes_config
 
-from ..schedule import CrossEntropyPlan, CrossEntropyProblem
-from .generic import CROSS_ENTROPY, CROSS_ENTROPY_FORWARD_FALLBACK
-from .sm80 import CROSS_ENTROPY_FORWARD_TARGETS
+from ..schedule import (
+    CrossEntropyPlan,
+    CrossEntropyProblem,
+    DistogramCrossEntropyPlan,
+    DistogramCrossEntropyProblem,
+)
+from . import sm80, sm89
+from .generic import (
+    CROSS_ENTROPY,
+    CROSS_ENTROPY_FORWARD_FALLBACK,
+    DISTOGRAM_CROSS_ENTROPY,
+    DISTOGRAM_FORWARD_FALLBACK,
+)
+from .sm90 import _has_sector_sized_class_tail, _tune_distogram_row_plan
+
+CROSS_ENTROPY_FORWARD_TARGETS = (*sm80.CROSS_ENTROPY_FORWARD_TARGETS, *sm89.CROSS_ENTROPY_FORWARD_TARGETS)
+CROSS_ENTROPY_BACKWARD_TARGETS = (*sm89.CROSS_ENTROPY_BACKWARD_TARGETS,)
+DISTOGRAM_FORWARD_TARGETS = (*sm80.DISTOGRAM_FORWARD_TARGETS, *sm89.DISTOGRAM_FORWARD_TARGETS)
+DISTOGRAM_BACKWARD_TARGETS = (*sm80.DISTOGRAM_BACKWARD_TARGETS, *sm89.DISTOGRAM_BACKWARD_TARGETS)
 
 __all__ = [
     "CROSS_ENTROPY",
+    "DISTOGRAM_CROSS_ENTROPY",
 ]
 
 
@@ -46,3 +63,54 @@ def _resolve_cross_entropy_forward(
     return select_launch_config(
         problem, CROSS_ENTROPY_FORWARD_FALLBACK, target=target, target_deltas=CROSS_ENTROPY_FORWARD_TARGETS
     ).resolve(problem)
+
+
+@lru_cache(maxsize=1024)
+def _cross_entropy_backward_target_changes_plan(problem: CrossEntropyProblem) -> bool:
+    return target_delta_changes_config(problem, CROSS_ENTROPY_FORWARD_FALLBACK, CROSS_ENTROPY_BACKWARD_TARGETS)
+
+
+@lru_cache(maxsize=1024)
+def _resolve_cross_entropy_backward(
+    problem: CrossEntropyProblem, *, target: TargetDescriptor | None
+) -> CrossEntropyPlan:
+    return select_launch_config(
+        problem, CROSS_ENTROPY_FORWARD_FALLBACK, target=target, target_deltas=CROSS_ENTROPY_BACKWARD_TARGETS
+    ).resolve(problem)
+
+
+@lru_cache(maxsize=1024)
+def _distogram_forward_target_changes_plan(problem: DistogramCrossEntropyProblem) -> bool:
+    return _has_sector_sized_class_tail(problem) or target_delta_changes_config(
+        problem, DISTOGRAM_FORWARD_FALLBACK, DISTOGRAM_FORWARD_TARGETS
+    )
+
+
+@lru_cache(maxsize=1024)
+def _resolve_distogram_forward(
+    problem: DistogramCrossEntropyProblem, *, target: TargetDescriptor | None
+) -> DistogramCrossEntropyPlan:
+    return _tune_distogram_row_plan(
+        problem,
+        select_launch_config(
+            problem, DISTOGRAM_FORWARD_FALLBACK, target=target, target_deltas=DISTOGRAM_FORWARD_TARGETS
+        ).resolve(problem),
+        target,
+    )
+
+
+@lru_cache(maxsize=1024)
+def _distogram_backward_target_changes_plan(problem: DistogramCrossEntropyProblem) -> bool:
+    return _has_sector_sized_class_tail(problem) or target_delta_changes_config(
+        problem, DISTOGRAM_FORWARD_FALLBACK, DISTOGRAM_BACKWARD_TARGETS
+    )
+
+
+@lru_cache(maxsize=1024)
+def _resolve_distogram_backward(
+    problem: DistogramCrossEntropyProblem, *, target: TargetDescriptor | None
+) -> DistogramCrossEntropyPlan:
+    plan = select_launch_config(
+        problem, DISTOGRAM_FORWARD_FALLBACK, target=target, target_deltas=DISTOGRAM_BACKWARD_TARGETS
+    ).resolve(problem, backward=True)
+    return _tune_distogram_row_plan(problem, plan, target)

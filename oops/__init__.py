@@ -30,6 +30,7 @@ from .atom.transfer.token_to_atom_broadcast import token_to_atom_broadcast
 from .atom.window.token_pair_to_atom_window_gather import token_pair_to_atom_window_gather
 from .feedforward.transition.transition import transition
 from .losses.cross_entropy.cross_entropy import cross_entropy
+from .losses.smooth_lddt.smooth_lddt_loss import smooth_lddt_loss
 from .msa.outer_product_mean.outer_product_mean import outer_product_mean
 from .msa.pair_weighted_average.pair_weighted_average import pair_weighted_average
 from .normalization.adaptive_layer_norm.adaptive_layer_norm import adaptive_layer_norm
@@ -58,6 +59,7 @@ __all__ = [
     "regular_csr_graph",
     "segment_softmax_csr",
     "segment_sum_csr",
+    "smooth_lddt_loss",
     "token_pair_to_atom_window_gather",
     "token_to_atom_broadcast",
     "transition",

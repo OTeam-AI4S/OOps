@@ -19,15 +19,24 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://oops.valtech.ai/about/license-faq/>.
 
+from __future__ import annotations
+
 from oops.core import LaunchProfile
 
-from ..schedule import CrossEntropyConfig, CrossEntropyProblem, CrossEntropySchedule
+from ..schedule import (
+    CrossEntropyConfig,
+    CrossEntropyProblem,
+    CrossEntropySchedule,
+    DistogramCrossEntropyConfig,
+    DistogramCrossEntropyProblem,
+    DistogramCrossEntropySchedule,
+)
 
 CROSS_ENTROPY = CrossEntropySchedule(CrossEntropyConfig())
-
-__all__ = [
-    "CROSS_ENTROPY",
-]
+DISTOGRAM_CROSS_ENTROPY = DistogramCrossEntropySchedule(DistogramCrossEntropyConfig(max_block_elements=8192))
 
 
 CROSS_ENTROPY_FORWARD_FALLBACK = LaunchProfile[CrossEntropyProblem, CrossEntropySchedule](CROSS_ENTROPY)
+DISTOGRAM_FORWARD_FALLBACK = LaunchProfile[DistogramCrossEntropyProblem, DistogramCrossEntropySchedule](
+    DISTOGRAM_CROSS_ENTROPY
+)
