@@ -20,6 +20,7 @@ from .pair.factorized_linear.factorized_linear import factorized_linear
 from .pair.norm_projection.norm_projection import norm_projection
 from .runtime import float32_dot_precision, get_float32_dot_precision, set_float32_dot_precision
 from .sparse.csr import CSRGraph, regular_csr_graph, validate_csr_metadata
+from .sparse.segment.segment_softmax_csr import segment_softmax_csr
 from .sparse.segment.segment_sum_csr import segment_sum_csr
 
 _warn_internal_users()
@@ -39,6 +40,7 @@ __all__ = [
     "outer_product_mean",
     "pair_weighted_average",
     "regular_csr_graph",
+    "segment_softmax_csr",
     "segment_sum_csr",
     "set_float32_dot_precision",
     "token_pair_to_atom_window_gather",
