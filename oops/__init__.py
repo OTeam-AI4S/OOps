@@ -7,6 +7,7 @@ from __future__ import annotations
 from ._edition import _warn_internal_users
 from ._errors import OOpsUnsupportedError
 from ._version import __version__
+from .atom.layout import AtomTokenLayout, validate_atom_to_token
 from .feedforward.transition.transition import transition
 from .msa.outer_product_mean.outer_product_mean import outer_product_mean
 from .msa.pair_weighted_average.pair_weighted_average import pair_weighted_average
@@ -20,6 +21,7 @@ from .sparse.csr import CSRGraph, regular_csr_graph, validate_csr_metadata
 _warn_internal_users()
 
 __all__ = [
+    "AtomTokenLayout",
     "CSRGraph",
     "OOpsUnsupportedError",
     "__version__",
@@ -34,5 +36,6 @@ __all__ = [
     "regular_csr_graph",
     "set_float32_dot_precision",
     "transition",
+    "validate_atom_to_token",
     "validate_csr_metadata",
 ]
