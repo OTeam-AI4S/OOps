@@ -21,6 +21,13 @@
 
 r"""Integer arithmetic for launch geometry."""
 
+from __future__ import annotations
+
+
+def encode_runtime_index_half(value: int) -> int:
+    # Odd 64-bit values avoid value and alignment specialization in runtime tuples.
+    return ((value & 0xFFFFFFFF) << 1) | (1 << 34) | 1
+
 
 def _next_power_of_two(value: int) -> int:
     return 1 << (value - 1).bit_length()

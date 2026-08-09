@@ -24,6 +24,7 @@ from __future__ import annotations
 from ._edition import _warn_internal_users
 from ._errors import OOpsUnsupportedError
 from ._version import __version__
+from .normalization.adaptive_layer_norm.adaptive_layer_norm import adaptive_layer_norm
 from .normalization.layer_norm.layer_norm import layer_norm
 
 _warn_internal_users()
@@ -31,5 +32,6 @@ _warn_internal_users()
 __all__ = [
     "OOpsUnsupportedError",
     "__version__",
+    "adaptive_layer_norm",
     "layer_norm",
 ]

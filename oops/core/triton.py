@@ -36,6 +36,20 @@ def negate_float_bits(value):
 
 
 @triton.jit
+def round_tf32(value):
+    # TF32 dot lowering can truncate inputs unless they are rounded explicitly.
+    bits = tl.inline_asm_elementwise("cvt.rna.tf32.f32 $0, $1;", "=r,f", [value], dtype=tl.int32, is_pure=True, pack=1)
+    return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def decode_runtime_index(low, high):
+    low = (low.to(tl.int64) >> 1) & 0xFFFFFFFF
+    high = (high.to(tl.int64) >> 1) & 0xFFFFFFFF
+    return low | (high << 32)
+
+
+@triton.jit
 def maximum_nan(left, right):
     return tl.maximum(left, right, propagate_nan=tl.PropagateNan.ALL)
 
@@ -45,6 +59,13 @@ def divide_rn(numerator, denominator):
     if numerator.dtype == tl.float32:
         return tl.div_rn(numerator, denominator)
     return numerator / denominator
+
+
+@triton.jit
+def add_rn(left, right):
+    return tl.inline_asm_elementwise(
+        "add.rn.f32 $0, $1, $2;", constraints="=f,f,f", args=[left, right], dtype=tl.float32, is_pure=True, pack=1
+    )
 
 
 @triton.jit

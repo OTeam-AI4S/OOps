@@ -1,0 +1,243 @@
+# OOps
+# Copyright (C) 2026-Present  Valhalla Technology
+
+# This file is part of OOps.
+
+# OOps is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# any later version.
+
+# OOps is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+# For additional terms and clarifications, please refer to our License FAQ at:
+# <https://oops.valtech.ai/about/license-faq/>.
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+from triton.language import TRITON_MAX_TENSOR_NUMEL
+
+from oops.core import validate_positive_parameters
+from oops.core._math import _ceil_div, _next_power_of_two, _require_power_of_two
+from oops.runtime import (
+    CUDA_MAX_GRID_X,
+    CUDA_MAX_GRID_YZ,
+    MIN_DOT_BLOCK,
+    halved_dot_blocks,
+    narrowed_dot_tile,
+)
+from oops.runtime.tiles import _require_dot_block, _require_num_warps
+
+from ...layer_norm.triton.schedule import LayerNormProblem
+
+
+@dataclass(frozen=True, slots=True)
+class AdaptiveLayerNormProblem:
+    num_rows: int
+    conditioning_num_rows: int
+    hidden_size: int
+    conditioning_size: int
+    dtype: torch.dtype
+    input_precision: str
+    multiprocessor_count: int = 1
+
+    def __post_init__(self) -> None:
+        validate_positive_parameters(
+            num_rows=self.num_rows,
+            conditioning_num_rows=self.conditioning_num_rows,
+            hidden_size=self.hidden_size,
+            multiprocessor_count=self.multiprocessor_count,
+        )
+        if self.conditioning_size < 0:
+            raise ValueError("conditioning_size must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class AdaptiveLayerNormBinding:
+    problem: AdaptiveLayerNormProblem | None
+    forward: ProjectionPlan | None
+    broadcast: tuple[bool, int, int] | None
+
+
+def _sample_grid(samples: int, base_tiles: int, multiprocessors: int) -> tuple[int, int]:
+    desired = min(samples, CUDA_MAX_GRID_YZ, max(1, _ceil_div(multiprocessors, base_tiles)))
+    span = _ceil_div(samples, desired)
+    return span, _ceil_div(samples, span)
+
+
+def _tile_grid(rows: int, channels: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    grid = (min(rows, CUDA_MAX_GRID_X), min(channels, CUDA_MAX_GRID_YZ))
+    return grid, (_ceil_div(rows, grid[0]), _ceil_div(channels, grid[1]))
+
+
+def _row_grid(rows: int) -> tuple[int, int]:
+    grid = min(rows, CUDA_MAX_GRID_X)
+    return grid, _ceil_div(rows, grid)
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectionConfig:
+    block_rows: int
+    block_channels: int
+    block_reduction: int | None
+    num_warps: int
+    num_stages: int
+    max_block_hidden: int = 256
+
+    def __post_init__(self) -> None:
+        validate_positive_parameters(
+            block_rows=self.block_rows,
+            block_channels=self.block_channels,
+            block_reduction=self.block_reduction,
+            num_warps=self.num_warps,
+            num_stages=self.num_stages,
+            max_block_hidden=self.max_block_hidden,
+        )
+        _require_dot_block("block_rows", self.block_rows)
+        _require_dot_block("block_channels", self.block_channels)
+        if self.block_reduction is not None:
+            _require_dot_block("block_reduction", self.block_reduction)
+        _require_power_of_two("max_block_hidden", self.max_block_hidden)
+
+
+@dataclass(frozen=True, slots=True)
+class AdaptiveLayerNormBackwardConfig:
+    tile_elements: int = 2048
+    max_block_rows: int = 32
+    max_partial_blocks: int = 1024
+    num_warps: int = 4
+    projection_tile: int = 32
+    projection_num_warps: int = 4
+    parameter_block: int = 256
+    parameter_num_warps: int = 4
+
+    def __post_init__(self) -> None:
+        _require_power_of_two("adaptive_layer_norm tile_elements", self.tile_elements)
+        _require_power_of_two("adaptive_layer_norm max_block_rows", self.max_block_rows)
+        _require_power_of_two("adaptive_layer_norm max_partial_blocks", self.max_partial_blocks)
+        _require_num_warps("adaptive_layer_norm num_warps", self.num_warps)
+        _require_dot_block("projection_tile", self.projection_tile)
+        _require_num_warps("adaptive_layer_norm projection_num_warps", self.projection_num_warps)
+        _require_power_of_two("adaptive_layer_norm parameter_block", self.parameter_block)
+        _require_num_warps("adaptive_layer_norm parameter_num_warps", self.parameter_num_warps)
+
+
+@dataclass(frozen=True, slots=True)
+class AdaptiveLayerNormForwardRule:
+    config: ProjectionConfig
+    min_tiles_per_sm: int = 0
+    min_hidden_size: int = 0
+    min_conditioning_size: int = 0
+    dtypes: tuple[torch.dtype, ...] | None = None
+
+    def can_implement(self, problem: AdaptiveLayerNormProblem) -> bool:
+        return self.dtypes is None or problem.dtype in self.dtypes
+
+    def is_preferred(self, problem: AdaptiveLayerNormProblem) -> bool:
+        if not self.can_implement(problem):
+            return False
+        if problem.hidden_size < self.min_hidden_size or problem.conditioning_size < self.min_conditioning_size:
+            return False
+        if self.min_tiles_per_sm > 0:
+            tiles = _ceil_div(problem.conditioning_num_rows, self.config.block_rows) * _ceil_div(
+                problem.hidden_size, self.config.block_channels
+            )
+            if tiles < problem.multiprocessor_count * self.min_tiles_per_sm:
+                return False
+        return True
+
+
+@dataclass(frozen=True, slots=True)
+class AdaptiveLayerNormBackwardRule:
+    config: AdaptiveLayerNormBackwardConfig
+    min_rows: int = 0
+    min_hidden_size: int = 0
+    min_conditioning_size: int = 0
+    dtypes: tuple[torch.dtype, ...] | None = None
+
+    def can_implement(self, problem: AdaptiveLayerNormProblem) -> bool:
+        return self.dtypes is None or problem.dtype in self.dtypes
+
+    def is_preferred(self, problem: AdaptiveLayerNormProblem) -> bool:
+        if not self.can_implement(problem):
+            return False
+        return (
+            problem.conditioning_num_rows >= self.min_rows
+            and problem.hidden_size >= self.min_hidden_size
+            and problem.conditioning_size >= self.min_conditioning_size
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectionPlan:
+    channel_tiles: int
+    block_rows: int
+    block_channels: int
+    block_hidden: int
+    block_reduction: int
+    num_warps: int
+    num_stages: int
+    input_precision: str
+
+
+def _make_projection_plan(
+    problem: AdaptiveLayerNormProblem,
+    config: ProjectionConfig,
+    shared_memory_bytes: int,
+    *,
+    weight_operands: int = 2,
+) -> ProjectionPlan:
+    # Dot reduction tiles meet the minimum MMA width; normalization uses logical K.
+    resident = max(MIN_DOT_BLOCK, _next_power_of_two(max(1, problem.conditioning_size)))
+    preferred = min(config.block_reduction, resident) if config.block_reduction is not None else resident
+    for block_reduction in halved_dot_blocks(preferred):
+        buffers = config.num_stages if config.block_reduction is not None else 1
+        tile = narrowed_dot_tile(
+            ((config.block_rows, candidate) for candidate in halved_dot_blocks(config.block_channels)),
+            block_reduction,
+            problem.dtype.itemsize,
+            shared_memory_bytes,
+            operands=weight_operands,
+            buffers=buffers,
+        )
+        if tile is not None:
+            block_rows, block_channels = tile
+            stages = 1 if config.block_reduction is None and block_reduction < resident else config.num_stages
+            return ProjectionPlan(
+                channel_tiles=_ceil_div(problem.hidden_size, block_channels),
+                block_rows=block_rows,
+                block_channels=block_channels,
+                block_hidden=min(config.max_block_hidden, _activation_columns(problem, block_rows)),
+                block_reduction=block_reduction,
+                num_warps=config.num_warps,
+                num_stages=stages,
+                input_precision=problem.input_precision,
+            )
+    # Guaranteed minimal MMA tile fallback so general hidden/conditioning widths never fail tile admission.
+    block_rows = MIN_DOT_BLOCK
+    block_channels = MIN_DOT_BLOCK
+    block_reduction = MIN_DOT_BLOCK
+    return ProjectionPlan(
+        channel_tiles=_ceil_div(problem.hidden_size, block_channels),
+        block_rows=block_rows,
+        block_channels=block_channels,
+        block_hidden=min(config.max_block_hidden, _activation_columns(problem, block_rows)),
+        block_reduction=block_reduction,
+        num_warps=config.num_warps,
+        num_stages=1,
+        input_precision=problem.input_precision,
+    )
+
+
+def _activation_columns(problem: AdaptiveLayerNormProblem, block_rows: int) -> int:
+    columns = LayerNormProblem(problem.num_rows, problem.hidden_size, problem.dtype).block_columns
+    return min(columns, TRITON_MAX_TENSOR_NUMEL // block_rows)
