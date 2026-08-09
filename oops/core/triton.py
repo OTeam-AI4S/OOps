@@ -86,6 +86,16 @@ def divide_rn(numerator, denominator):
 
 
 @triton.jit
+def atomic_add_gradient(bank, offset, value, active):
+    tl.atomic_add(bank + offset, value.to(bank.dtype.element_ty), active & (value != 0.0), sem="relaxed")
+
+
+@triton.jit
+def segmented_scan_add(left_start, left_value, right_start, right_value):
+    return left_start | right_start, tl.where(right_start, right_value, left_value + right_value)
+
+
+@triton.jit
 def add_rn(left, right):
     return tl.inline_asm_elementwise(
         "add.rn.f32 $0, $1, $2;", constraints="=f,f,f", args=[left, right], dtype=tl.float32, is_pure=True, pack=1
