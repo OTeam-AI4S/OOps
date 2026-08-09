@@ -25,12 +25,27 @@ from dataclasses import replace
 
 import torch
 from torch import Tensor
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
+from oops.attention._layout import compact_attention_view
 from oops.runtime import is_compiling, is_external_fake, matmul_precision
 from oops.runtime import needs_grad as tensors_need_grad
 
 from .contract import FlashAttentionBackend, PreparedAttention
 from .generic import run_attention_forward
+from .problem import attention_bias_modifies_probabilities, attention_score_result
+
+
+def prepare_attention_mask(mask: Tensor) -> Tensor:
+    view = compact_attention_view(mask)
+    packed = view.to(dtype=torch.int16, memory_format=torch.contiguous_format)
+    if view is mask:
+        return packed
+    strides = tuple(
+        0 if statically_known_true(stride == 0) else prepared_stride
+        for stride, prepared_stride in zip(mask.stride(), packed.stride(), strict=True)
+    )
+    return packed.as_strided(mask.shape, strides)
 
 
 def dispatch_attention(
@@ -42,14 +57,13 @@ def dispatch_attention(
     bias: Tensor | None,
     scale: float | None,
     inference_op,
-    bias_forward_op,
     forward_op,
     prepared: PreparedAttention | None = None,
 ) -> Tensor:
-
-    if mask is not None:
+    needs_grad = tensors_need_grad(query, key, value, bias)
+    if needs_grad and mask is not None:
         previous_strides = mask.stride()
-        mask = mask.to(dtype=torch.int16, memory_format=torch.contiguous_format)
+        mask = prepare_attention_mask(mask)
         if prepared is not None and mask.stride() != previous_strides:
             prepared = replace(
                 prepared,
@@ -61,7 +75,7 @@ def dispatch_attention(
         external_fake = False if compiling else is_external_fake(query)
     else:
         compiling = external_fake = False
-    if not tensors_need_grad(query, key, value, bias):
+    if not needs_grad:
         if not compiling and not external_fake:
             return run_attention_forward(
                 backend,
@@ -76,26 +90,25 @@ def dispatch_attention(
                 prepared=prepared,
             )[0]
         return inference_op(query, key, value, mask, bias, scale, precision)
+    save_output = query.requires_grad or key.requires_grad
     if bias is not None:
-        output, _lse = bias_forward_op(query, key, value, mask, bias, scale, precision)
-    else:
-        output, _lse = forward_op(query, key, value, mask, scale, precision)
-    return output.to(query.dtype)
+        save_output = save_output or (bias.requires_grad and attention_bias_modifies_probabilities(bias))
+    output, _, _ = forward_op(query, key, value, mask, bias, scale, precision, save_output)
+    return output
 
 
 def fake_attention_forward(
-    backend: FlashAttentionBackend,
-    query: Tensor,
-    key: Tensor,
-    value: Tensor,
-    mask: Tensor | None,
-    bias: Tensor | None,
-) -> tuple[Tensor, Tensor]:
-
-    problem = backend.bind_problem(query, key, value, mask, bias, bind_launch_strides=False)
+    query: Tensor, scale: float | None, *, contiguous_zero_scale: bool = True, save_output: bool = True
+) -> tuple[Tensor, Tensor, Tensor | None]:
+    contiguous = contiguous_zero_scale and scale == 0.0
     return (
-        torch.empty_like(query, dtype=torch.float32),
-        torch.empty(problem.lse_shape, device=query.device, dtype=torch.float32),
+        attention_score_result(query, contiguous=contiguous),
+        query.new_empty(query.shape[:-1], dtype=torch.int64),
+        (
+            attention_score_result(query, contiguous=contiguous, dtype=torch.float32)
+            if save_output and query.dtype != torch.float32
+            else None
+        ),
     )
 
 
@@ -105,57 +118,72 @@ def fake_attention_backward(
     key: Tensor,
     value: Tensor,
     bias: Tensor | None,
+    scale: float | None,
     need_grad_query: bool,
     need_grad_key: bool,
     need_grad_value: bool,
     need_grad_bias: bool,
+    *,
+    contiguous_zero_scale: bool = True,
+    segmented: bool = False,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
-
     grad_bias = None
     if bias is not None and need_grad_bias:
-        memory_format = torch.contiguous_format if backend.contiguous_fake_bias_gradient else torch.preserve_format
+        contiguous_bias = not segmented and backend.contiguous_fake_bias_gradient
+        memory_format = torch.contiguous_format if contiguous_bias else torch.preserve_format
         grad_bias = torch.empty_like(bias, memory_format=memory_format)
-    return (
-        torch.empty_like(query) if need_grad_query else None,
-        torch.empty_like(key) if need_grad_key else None,
+    contiguous = contiguous_zero_scale and scale == 0.0
+    gradients = (
+        attention_score_result(query, contiguous=contiguous) if need_grad_query else None,
+        attention_score_result(key, contiguous=contiguous) if need_grad_key else None,
         torch.empty_like(value) if need_grad_value else None,
         grad_bias,
     )
-
-
-def setup_attention_bias_context(ctx, inputs, output) -> None:
-
-    query, key, value, mask, bias, scale, precision = inputs
-    attention_output, lse = output
-    needs_delta = ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or ctx.needs_input_grad[4]
-    ctx.scale = scale
-    ctx.precision = precision
-    ctx.mark_non_differentiable(lse)
-    ctx.set_materialize_grads(False)
-    # A dV-only backward never dereferences the V/output placeholder slots.
-    ctx.save_for_backward(
-        query, key, value if needs_delta else key, mask, bias, attention_output if needs_delta else query, lse
+    live = torch.sym_min(1, query.numel()) * torch.sym_min(1, key.numel())
+    if statically_known_true(live == 1):
+        return gradients
+    grad_query, grad_key, grad_value, grad_bias = (
+        (
+            torch.empty_strided(
+                item.shape,
+                tuple(live * stride for stride in item.stride()),
+                device=item.device,
+                dtype=item.dtype,
+            )
+            if item is not None
+            else None
+        )
+        for item in gradients
     )
+    return grad_query, grad_key, grad_value, grad_bias
+
+
+def setup_attention_outputs(ctx, outputs: tuple[Tensor, Tensor, Tensor | None]) -> tuple[Tensor, Tensor]:
+    output, lse, unrounded = outputs
+    ctx.set_materialize_grads(False)
+    if unrounded is None:
+        ctx.mark_non_differentiable(lse)
+        return output, lse
+    ctx.mark_non_differentiable(lse, unrounded)
+    return unrounded, lse
 
 
 def setup_attention_context(ctx, inputs, output) -> None:
-
-    query, key, value, mask, scale, precision = inputs
-    attention_output, lse = output
-    needs_delta = ctx.needs_input_grad[0] or ctx.needs_input_grad[1]
+    query, key, value, mask, bias, scale, precision, save_output = inputs
+    attention_output, lse = setup_attention_outputs(ctx, output)
     ctx.scale = scale
     ctx.precision = precision
-    ctx.mark_non_differentiable(lse)
-    ctx.set_materialize_grads(False)
+    # A dV-only backward never dereferences the V/output placeholder slots.
     ctx.save_for_backward(
-        query, key, value if needs_delta else key, mask, attention_output if needs_delta else query, lse
+        query, key, value if save_output else None, mask, bias, attention_output if save_output else None, lse
     )
 
 
-def make_attention_bias_backward(backward_op):
-
-    def backward(ctx, grad_output: Tensor, grad_lse: Tensor | None):
+def make_attention_backward(backward_op):
+    def backward(ctx, grad_output: Tensor, grad_lse: Tensor | None, grad_unrounded: Tensor | None):
         query, key, value, mask, bias, output, lse = ctx.saved_tensors
+        if value is None:
+            value, output = key, query
         need_grad_query, need_grad_key, need_grad_value = ctx.needs_input_grad[:3]
         grad_query, grad_key, grad_value, grad_bias = backward_op(
             grad_output,
@@ -173,30 +201,6 @@ def make_attention_bias_backward(backward_op):
             need_grad_value,
             ctx.needs_input_grad[4],
         )
-        return grad_query, grad_key, grad_value, None, grad_bias, None, None
-
-    return backward
-
-
-def make_attention_backward(backward_op):
-
-    def backward(ctx, grad_output: Tensor, grad_lse: Tensor | None):
-        query, key, value, mask, output, lse = ctx.saved_tensors
-        need_grad_query, need_grad_key, need_grad_value = ctx.needs_input_grad[:3]
-        grad_query, grad_key, grad_value = backward_op(
-            grad_output,
-            query,
-            key,
-            value,
-            mask,
-            output,
-            lse,
-            ctx.scale,
-            ctx.precision,
-            need_grad_query,
-            need_grad_key,
-            need_grad_value,
-        )
-        return grad_query, grad_key, grad_value, None, None, None
+        return grad_query, grad_key, grad_value, None, grad_bias, None, None, None
 
     return backward

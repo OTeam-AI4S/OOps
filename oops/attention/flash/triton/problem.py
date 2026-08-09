@@ -23,14 +23,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from math import prod
 
 import torch
 import triton
 from torch import Tensor
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
+from oops.attention._layout import compact_attention_view
 from oops.core.launch import validate_positive_parameters
-from oops.runtime import HALF_DTYPES, STANDARD_FLOAT_DTYPES, is_compiling, tensors_share_device
+from oops.runtime import (
+    STANDARD_FLOAT_DTYPES,
+    is_compiling,
+    is_external_fake,
+    require_shape,
+    tensors_share_device,
+)
 
 from ..mask import MASK_KEY, MASK_NONE, pair_mask_kind
 from ..qkv import degenerate_shape, degenerate_strides
@@ -38,8 +46,8 @@ from ..qkv import degenerate_shape, degenerate_strides
 # tl.dot requires each matrix dimension to be at least 16.
 MIN_BLOCK_CHANNEL = 16
 
-MAX_HEAD_SIZE = 256
 SUPPORTED_DTYPES = STANDARD_FLOAT_DTYPES
+BIAS_PARTIAL_WORKSPACE_BYTES = 16 << 20
 
 
 def block_channel_size(head_size: int) -> int:
@@ -48,6 +56,19 @@ def block_channel_size(head_size: int) -> int:
 
 def resolve_scale(head_size: int, scale: float | None) -> float:
     return float(head_size**-0.5 if scale is None else scale)
+
+
+def empty_attention_gradient(operand: Tensor, block_channel: int) -> Tensor:
+    dtype = torch.float32 if operand.shape[-1] > block_channel else operand.dtype
+    return torch.empty_like(operand, dtype=dtype)
+
+
+def zero_attention_gradient(operand: Tensor) -> Tensor:
+    return torch.zeros((), device=operand.device, dtype=operand.dtype).expand(operand.shape)
+
+
+def cast_attention_gradient(gradient: Tensor | None, dtype: torch.dtype) -> Tensor | None:
+    return gradient.to(dtype) if gradient is not None and gradient.dtype != dtype else gradient
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,13 +138,26 @@ def attention_bias_strides(tensor: Tensor | None) -> Strides5:
     if tensor is None:
         return 0, 0, 0, 0, 0
     batch, group, head, query, key = degenerate_strides(tensor, 5)
+    if tensor.dim() == 5 and statically_known_true(tensor.shape[0] == 1):
+        batch = 0
+    if statically_known_true(tensor.shape[-1] == 1):
+        key = 0
+    if statically_known_true(tensor.shape[-2] == 1):
+        query = 0
+    if statically_known_true(tensor.shape[-3] == 1):
+        head = 0
     return batch, group, head, query, key
 
 
 def attention_shared_bias_strides(tensor: Tensor) -> Strides4:
 
-    batch, _group, head, query, key = degenerate_strides(tensor, 5)
+    batch, _group, head, query, key = attention_bias_strides(tensor)
     return batch, head, query, key
+
+
+def attention_bias_modifies_probabilities(bias: Tensor | None) -> bool:
+    # A single key-axis bias shifts every score in its row by the same amount.
+    return bias is not None and not statically_known_true(bias.shape[-1] == 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,10 +171,11 @@ class AttentionProblem:
     query_strides: Strides5
     key_strides: Strides5
     value_strides: Strides5
-    mask_strides: Strides4
+    mask_strides: Strides5
     bias_strides: Strides5
     shared_bias_strides: Strides4
     bias_groups: int
+    mask_batch_layout: tuple[tuple[int, int], ...] = ()
 
     @property
     def num_heads(self) -> int:
@@ -169,7 +204,7 @@ class AttentionProblem:
 
 def supports_head_major_qkv(query: Tensor, key: Tensor, value: Tensor) -> bool:
 
-    return (
+    if not (
         query.is_cuda
         and key.is_cuda
         and value.is_cuda
@@ -180,15 +215,22 @@ def supports_head_major_qkv(query: Tensor, key: Tensor, value: Tensor) -> bool:
         and query.dtype in SUPPORTED_DTYPES
         and key.dtype == query.dtype
         and value.dtype == query.dtype
-        and query.shape[:-2] == key.shape[:-2] == value.shape[:-2]
-        and key.shape[-1] == query.shape[-1]
-        and value.shape[-1] == query.shape[-1]
-        and value.shape[-2] == key.shape[-2]
-        and query.shape[-3] > 0
-        and query.shape[-2] > 0
-        and key.shape[-2] > 0
-        and 0 < query.shape[-1] <= MAX_HEAD_SIZE
-    )
+    ):
+        return False
+    relations = [
+        *(left == right for left, right in zip(query.shape[:-2], key.shape[:-2], strict=True)),
+        *(left == right for left, right in zip(key.shape[:-2], value.shape[:-2], strict=True)),
+        key.shape[-1] == query.shape[-1],
+        value.shape[-1] == query.shape[-1],
+        value.shape[-2] == key.shape[-2],
+    ]
+    if is_compiling() or is_external_fake(query):
+        for relation in relations:
+            if relation is False:
+                return False
+            require_shape(relation, "attention Q/K/V shapes must match")
+        return True
+    return all(relations)
 
 
 def supports_pair_mask(query: Tensor, key: Tensor, mask: Tensor | None) -> bool:
@@ -198,29 +240,69 @@ def supports_pair_mask(query: Tensor, key: Tensor, mask: Tensor | None) -> bool:
     kind = pair_mask_kind(query, mask)
     if not (mask.is_cuda and tensors_share_device(query, mask) and mask.dtype == torch.bool and kind != MASK_NONE):
         return False
-    trailing = (key.shape[-2],) if kind == MASK_KEY else (query.shape[-2], key.shape[-2])
-    batch, samples = degenerate_shape(query, 5)[:2]
-    shape = degenerate_shape(mask, len(trailing) + 2)
-    return shape[0] == batch and shape[1] in (1, samples) and shape[2:] == trailing
+    has_heads = mask.dim() >= query.dim()
+    batch, samples, heads = degenerate_shape(query, 5)[:3]
+    if mask.dim() > 5:
+        shape = (prod(mask.shape[:-4]), *mask.shape[-4:])
+    else:
+        shape = degenerate_shape(mask, 5 if has_heads else 3 if kind == MASK_KEY else 4)
+    batch_matches = shape[0] == batch
+    if mask.dim() <= 5:
+        batch_matches = (shape[0] == 1) | batch_matches
+    relations = [batch_matches, (shape[1] == 1) | (shape[1] == samples), shape[-1] == key.shape[-2]]
+    if kind != MASK_KEY:
+        relations.append((shape[-2] == 1) | (shape[-2] == query.shape[-2]))
+    if has_heads:
+        relations.append((shape[-3] == 1) | (shape[-3] == heads))
+    if is_compiling() or is_external_fake(query):
+        for relation in relations:
+            require_shape(relation, "attention mask axes must match Q/K or broadcast")
+        return True
+    return all(relations)
 
 
-def pair_mask_strides(mask_kind: int, mask: Tensor | None) -> tuple[int, int, int, int]:
+def pair_mask_batch_layout(mask: Tensor | None) -> tuple[tuple[int, int], ...]:
+    if mask is None or mask.dim() <= 5:
+        return ()
+    return tuple(zip(mask.shape[:-4], mask.stride()[:-4], strict=True))
+
+
+def pair_mask_strides(query: Tensor, mask_kind: int, mask: Tensor | None) -> Strides5:
 
     if mask_kind == MASK_NONE or mask is None:
-        return (0, 0, 0, 0)
-    if mask_kind == MASK_KEY:
+        return (0, 0, 0, 0, 0)
+    head_stride = 0
+    if mask.dim() > 5:
+        sample_stride, head_stride, query_stride, key_stride = mask.stride()[-4:]
+        batch_stride = 0
+        samples = mask.shape[-4]
+        if statically_known_true(mask.shape[-3] == 1):
+            head_stride = 0
+    elif mask_kind == MASK_KEY:
         batch_stride, sample_stride, key_stride = degenerate_strides(mask, 3)
         samples = degenerate_shape(mask, 3)[1]
         query_stride = 0
+    elif mask.dim() == query.dim():
+        batch_stride, sample_stride, head_stride, query_stride, key_stride = degenerate_strides(mask, 5)
+        samples = degenerate_shape(mask, 5)[1]
+        if statically_known_true(mask.shape[-3] == 1):
+            head_stride = 0
     else:
         batch_stride, sample_stride, query_stride, key_stride = degenerate_strides(mask, 4)
         samples = degenerate_shape(mask, 4)[1]
+    if query.dim() == 5 and mask.dim() <= 5 and statically_known_true(mask.shape[0] == 1):
+        batch_stride = 0
     return (
         batch_stride,
         0 if statically_known_true(samples == 1) else sample_stride,
-        query_stride,
+        head_stride,
+        0 if mask_kind == MASK_KEY or statically_known_true(mask.shape[-2] == 1) else query_stride,
         key_stride,
     )
+
+
+def supports_attention_bias_dtype(query: Tensor, bias: Tensor) -> bool:
+    return bias.dtype in (query.dtype, torch.float32)
 
 
 def supports_pair_bias(query: Tensor, key: Tensor, pair_bias: Tensor | None) -> bool:
@@ -231,47 +313,54 @@ def supports_pair_bias(query: Tensor, key: Tensor, pair_bias: Tensor | None) -> 
         return False
     target = degenerate_shape(query, 5)[:-1] + (key.shape[-2],)
     shape = degenerate_shape(pair_bias, 5)
-    batch_stride = degenerate_strides(pair_bias, 5)[0]
-    autocast_float32_bias = (
-        query.dtype in HALF_DTYPES
-        and pair_bias.dtype == torch.float32
-        and pair_bias.device == query.device
-        and torch.is_autocast_enabled("cuda")
-        and torch.get_autocast_dtype("cuda") == query.dtype
-    )
     if not (
-        pair_bias.is_cuda
-        and tensors_share_device(query, pair_bias)
-        and (pair_bias.dtype == query.dtype or autocast_float32_bias)
+        pair_bias.is_cuda and tensors_share_device(query, pair_bias) and supports_attention_bias_dtype(query, pair_bias)
     ):
         return False
-    if is_compiling():
-        torch._check(shape[0] == target[0])
-        torch._check((target[0] == 1) | (batch_stride != 0))
-        for size, target_size in zip(shape[1:], target[1:]):
-            torch._check((size == 1) | (size == target_size))
+    if is_compiling() or is_external_fake(query):
+        for size, target_size in zip(shape, target):
+            require_shape((size == 1) | (size == target_size), "attention bias axes must match Q/K or broadcast")
         return True
-    return (
-        shape[0] == target[0]
-        and (target[0] == 1 or batch_stride != 0)
-        and all(size in (1, target_size) for size, target_size in zip(shape[1:], target[1:]))
-    )
+    return all(size in (1, target_size) for size, target_size in zip(shape, target))
 
 
-def expand_pair_bias(query: Tensor, key: Tensor, pair_bias: Tensor | None) -> Tensor | None:
-    r"""Keep the sample axis at ``S|1``; expansion reduces only head/query/key sharing."""
+def attention_score_result(
+    operand: Tensor,
+    *,
+    contiguous: bool,
+    zero: bool = False,
+    dtype: torch.dtype | None = None,
+) -> Tensor:
+    if contiguous:
+        allocate = torch.zeros if zero else torch.empty
+        return allocate(operand.shape, device=operand.device, dtype=operand.dtype if dtype is None else dtype)
+    if operand.is_neg():
+        operand = torch._neg_view(operand)
+    allocate_like = torch.zeros_like if zero else torch.empty_like
+    return allocate_like(operand, dtype=dtype)
 
-    if pair_bias is None:
-        return None
-    target = (*pair_bias.shape[:-3], query.shape[-3], query.shape[-2], key.shape[-2])
-    if pair_bias.shape == target and pair_bias.is_contiguous():
-        return pair_bias
-    return pair_bias.contiguous().expand(*target)
+
+def resolve_attention_qkv(
+    query: Tensor, key: Tensor, value: Tensor, scale: float | None, *, read_value: bool = True
+) -> tuple[Tensor, Tensor, Tensor]:
+    # A zero scale removes the contraction even when its unscaled sum would overflow.
+    if scale == 0.0:
+        zero = torch.zeros((), device=query.device, dtype=query.dtype)
+        return (
+            zero.expand(query.shape),
+            zero.expand(key.shape),
+            resolve_attention_operand(value) if read_value else value,
+        )
+    resolved_query = resolve_attention_operand(query)
+    resolved_key = resolved_query if key is query else resolve_attention_operand(key)
+    if read_value:
+        value = resolved_query if value is query else resolved_key if value is key else resolve_attention_operand(value)
+    return resolved_query, resolved_key, value
 
 
 def resolve_attention_operand(tensor: Tensor) -> Tensor:
-    if tensor.is_conj():
-        tensor = tensor.resolve_conj()
-    if tensor.is_neg():
-        tensor = tensor.resolve_neg()
-    return tensor
+    if not (tensor.is_conj() or tensor.is_neg()):
+        return tensor
+    view = compact_attention_view(tensor)
+    resolved = view.resolve_conj().resolve_neg()
+    return resolved if view is tensor else resolved.expand(tensor.shape)

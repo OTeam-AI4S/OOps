@@ -30,7 +30,7 @@ import torch
 from torch import Tensor
 from torch.fx.experimental.symbolic_shapes import guard_or_false
 
-from oops.runtime import broadcast_shapes, independent_grad_views, native_autograd, unsupported
+from oops.runtime import broadcast_shapes, independent_grad_views, native_autograd
 
 from .autocast import _cpu_autocast_context, _cpu_autocast_dtype, _deferred_autocast_dtype
 from .instructions import _INSTRUCTION_FIELDS, TensorProductInstruction, _EncodedInstruction
@@ -50,8 +50,6 @@ def _equivariant_tensor_product_dynamic(
     output_dim: int,
     basis_origin: int,
 ) -> Tensor:
-    if features.is_cuda:
-        raise unsupported("equivariant_tensor_product", "native PyTorch execution is restricted to CPU")
     # Graph-internal sizes become concrete when the shared row tiler runs.
     encoded = [getattr(instruction, field) for instruction in instructions for field in _INSTRUCTION_FIELDS]
     if basis_origin:
@@ -101,6 +99,12 @@ def _decode_instructions(encoded: tuple[int | None, ...]) -> tuple[TensorProduct
     )
 
 
+def _dynamic_autocast_context(features: Tensor, cpu_autocast: torch.dtype | None):
+    if features.is_cuda:
+        return torch.autocast("cuda", enabled=False)
+    return _cpu_autocast_context(cpu_autocast)
+
+
 @torch.library.custom_op(
     "oops::_equivariant_tensor_product_dynamic",
     mutates_args=(),
@@ -110,9 +114,7 @@ def _decode_instructions(encoded: tuple[int | None, ...]) -> tuple[TensorProduct
     ),
 )
 def _forward(features, basis, weights, encoded, channels, dim, cpu_autocast):
-    if features.is_cuda:
-        raise unsupported("equivariant_tensor_product", "native PyTorch execution is restricted to CPU")
-    with _cpu_autocast_context(cpu_autocast):
+    with _dynamic_autocast_context(features, cpu_autocast):
         return _equivariant_tensor_product_native(
             features, basis, weights, _decode_instructions(tuple(encoded)), output_channels=channels, output_dim=dim
         ).contiguous()
@@ -148,9 +150,7 @@ def _tile_vjp(output_shape, values, grad, blocks, runs, needs, *, create_graph):
     ),
 )
 def _backward(grad, features, basis, weights, encoded, channels, cpu_autocast, needs):
-    if features.is_cuda:
-        raise unsupported("equivariant_tensor_product", "native PyTorch execution is restricted to CPU")
-    with _cpu_autocast_context(cpu_autocast):
+    with _dynamic_autocast_context(features, cpu_autocast):
         return _execute_vjp(grad, features, basis, weights, encoded, channels, needs)
 
 
@@ -204,7 +204,7 @@ def _autograd_backward(ctx, grad):
     args = grad, *ctx.saved_tensors, ctx.encoded, ctx.channels
     needs = ctx.needs_input_grad[:3]
     if torch.is_grad_enabled():
-        with _cpu_autocast_context(ctx.cpu_autocast):
+        with _dynamic_autocast_context(ctx.saved_tensors[0], ctx.cpu_autocast):
             gradients = _execute_vjp(*args, needs, create_graph=True)
     else:
         gradients = _backward(*args, ctx.cpu_autocast, list(needs))
