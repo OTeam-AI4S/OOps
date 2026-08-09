@@ -154,8 +154,7 @@ def smooth_lddt_loss(
             with a non-boolean ``coordinates_mask``. Also raised for mismatched devices,
             invalid prediction rank, multiplicity or reduction, or incompatible layouts.
         OOpsUnsupportedError: If inputs are outside the supported dtype, shape, layout, or device domain,
-            forward-mode AD is requested, or strict determinism is unsupported
-            for the supplied shape.
+            or forward-mode AD is requested.
 
     Notes:
         Each sample's loss is one minus the weighted mean of
@@ -172,9 +171,7 @@ def smooth_lddt_loss(
         and the nonzero nucleotide indicator are not differentiable. Forward-mode
         and higher-order AD are unsupported. Forward and first-order reverse mode
         support ``torch.compile(fullgraph=True, dynamic=True)`` over batch and atom counts.
-        The Ada forward uses fixed-order accumulation. On other targets, strict
-        deterministic mode rejects forwards that use multiple contributing blocks
-        per sample. ``warn_only=True`` warns and continues in that case.
+        The Ada forward uses fixed-order accumulation. Other targets may differ in the last bits.
 
     Examples:
         >>> import torch

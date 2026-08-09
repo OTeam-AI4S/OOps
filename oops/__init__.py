@@ -28,6 +28,8 @@ from .atom.layout import AtomTokenLayout, validate_atom_to_token
 from .atom.transfer.atom_to_token_mean import atom_to_token_mean
 from .atom.transfer.token_to_atom_broadcast import token_to_atom_broadcast
 from .atom.window.token_pair_to_atom_window_gather import token_pair_to_atom_window_gather
+from .equivariant.tensor_product.instructions import TensorProductInstruction, degree_dimension
+from .equivariant.tensor_product.weighted_tensor_product import weighted_tensor_product
 from .feedforward.transition.transition import transition
 from .losses.cross_entropy.cross_entropy import cross_entropy
 from .losses.smooth_lddt.smooth_lddt_loss import smooth_lddt_loss
@@ -47,10 +49,12 @@ __all__ = [
     "AtomTokenLayout",
     "CSRGraph",
     "OOpsUnsupportedError",
+    "TensorProductInstruction",
     "__version__",
     "adaptive_layer_norm",
     "atom_to_token_mean",
     "cross_entropy",
+    "degree_dimension",
     "factorized_linear",
     "layer_norm",
     "norm_projection",
@@ -65,4 +69,5 @@ __all__ = [
     "transition",
     "validate_atom_to_token",
     "validate_csr_metadata",
+    "weighted_tensor_product",
 ]

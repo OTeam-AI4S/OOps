@@ -19,17 +19,24 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://oops.valtech.ai/about/license-faq/>.
 
-r"""SM80 launch-profile deltas."""
+from __future__ import annotations
 
 import torch
 
 from oops.core import LaunchProfileDelta, TargetProfile, TargetSelector
 
-from ..schedule import SmoothLddtDenseConfig, SmoothLddtDenseProblem, SmoothLddtDenseRule, SmoothLddtDenseSchedule
+from ..schedule import (
+    SmoothLddtDenseConfig,
+    SmoothLddtDenseProblem,
+    SmoothLddtDenseRule,
+    SmoothLddtDenseSchedule,
+    SmoothLddtMaskConfig,
+    SmoothLddtMaskProblem,
+    SmoothLddtMaskRule,
+    SmoothLddtMaskSchedule,
+)
 
 _SM80 = TargetSelector(backend="cuda", architectures=("sm80",))
-
-
 DENSE_TARGETS = (
     TargetProfile(
         _SM80,
@@ -44,6 +51,17 @@ DENSE_TARGETS = (
         ),
     ),
 )
-
-
-__all__ = ["DENSE_TARGETS"]
+MASK_FORWARD_TARGETS = (
+    TargetProfile(
+        _SM80,
+        LaunchProfileDelta[SmoothLddtMaskProblem, SmoothLddtMaskSchedule](
+            rules=(
+                SmoothLddtMaskRule(
+                    SmoothLddtMaskSchedule(SmoothLddtMaskConfig(block_pairs=512, num_warps=8)),
+                    min_atoms=1024,
+                    dtypes=(torch.float32, torch.bfloat16),
+                ),
+            )
+        ),
+    ),
+)

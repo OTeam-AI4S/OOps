@@ -21,30 +21,18 @@
 
 from __future__ import annotations
 
-from oops.core import TargetDescriptor, TargetSelector
-from oops.core._math import _ceil_div
+from oops.core import LaunchProfileDelta, TargetProfile, TargetSelector
 
-from ..schedule import SmoothLddtDenseConfig, SmoothLddtDenseProblem, SmoothLddtDenseSchedule
+from ..schedule import SmoothLddtDenseConfig, SmoothLddtDenseProblem, SmoothLddtDenseRule, SmoothLddtDenseSchedule
 
 _SM90 = TargetSelector(backend="cuda", architectures=("sm90",))
 DENSE_FORWARD_SM90 = SmoothLddtDenseSchedule(SmoothLddtDenseConfig(block_pairs=512))
 
-
-def _dense_forward_has_multiple_tiles(problem: SmoothLddtDenseProblem) -> bool:
-    return problem.atoms * problem.atoms > DENSE_FORWARD_SM90.config.block_pairs
-
-
-def _dense_forward_can_fill_wave(problem: SmoothLddtDenseProblem, target: TargetDescriptor | None) -> bool:
-    if target is None or not _SM90.matches(target) or not _dense_forward_has_multiple_tiles(problem):
-        return False
-    resources = target.resources
-    processors = resources.multiprocessor_count
-    max_threads = resources.max_threads_per_multiprocessor
-    warp_size = resources.warp_size
-    if processors is None or max_threads is None or warp_size is None:
-        return False
-    # The larger tile amortizes atomic updates when it still fills a resident CTA wave.
-    config = DENSE_FORWARD_SM90.config
-    ctas_per_sm = max_threads // (config.num_warps * warp_size)
-    tiles = _ceil_div(problem.atoms * problem.atoms, config.block_pairs) * problem.batch
-    return ctas_per_sm > 0 and tiles >= processors * ctas_per_sm
+DENSE_FORWARD_TARGETS = (
+    TargetProfile(
+        _SM90,
+        LaunchProfileDelta[SmoothLddtDenseProblem, SmoothLddtDenseSchedule](
+            rules=(SmoothLddtDenseRule(DENSE_FORWARD_SM90, fill_wave=True),)
+        ),
+    ),
+)
