@@ -32,6 +32,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dynamic = [
@@ -40,6 +41,10 @@ dynamic = [
 dependencies = [
   "torch>=2.13",
   "triton",
+]
+optional-dependencies.test = [
+  "pytest",
+  "pytest-cov",
 ]
 urls.homepage = "https://oops.valtech.ai/"
 urls.issues = "https://github.com/OTeam-AI4S/OOps/issues"
@@ -74,12 +79,17 @@ messages_control.disable = """
 """
 reports.output-format = "colorized"
 
+[tool.pyproject-fmt]
+max_supported_python = "3.15"
+
 [tool.mypy]
 ignore_missing_imports = true
 python_version = "3.12"
 
 [tool.pytest]
 ini_options.addopts = "--doctest-modules --cov=oops"
+ini_options.testpaths = [ "tests" ]
+ini_options.markers = [ "cuda_device(index): Select the CUDA device for one behavior case." ]
 
 [tool.coverage]
 run.branch = true
