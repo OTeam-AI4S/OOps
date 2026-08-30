@@ -43,6 +43,7 @@ from .equivariant.tensor_product.weighted_tensor_product_csr_sum import weighted
 from .feedforward.transition.transition import transition
 from .losses.cross_entropy.cross_entropy import cross_entropy
 from .losses.smooth_lddt.smooth_lddt_loss import smooth_lddt_loss
+from .msa.categorical_projection.categorical_msa_projection import categorical_msa_projection
 from .msa.outer_product_mean.outer_product_mean import outer_product_mean
 from .msa.pair_weighted_average.pair_weighted_average import pair_weighted_average
 from .normalization.adaptive_layer_norm.adaptive_layer_norm import adaptive_layer_norm
@@ -64,6 +65,7 @@ __all__ = [
     "__version__",
     "adaptive_layer_norm",
     "atom_to_token_mean",
+    "categorical_msa_projection",
     "clebsch_gordan",
     "cross_entropy",
     "degree_dimension",
