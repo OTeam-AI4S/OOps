@@ -24,6 +24,7 @@ from .equivariant.tensor_product.tensor_product import tensor_product
 from .equivariant.tensor_product.weighted_tensor_product import weighted_tensor_product
 from .equivariant.tensor_product.weighted_tensor_product_csr_sum import weighted_tensor_product_csr_sum
 from .feedforward.transition.transition import transition
+from .geometry.knn.masked_knn import masked_knn
 from .losses.cross_entropy.cross_entropy import cross_entropy
 from .losses.smooth_lddt.smooth_lddt_loss import smooth_lddt_loss
 from .mask.pair_mask_from_msa_mask import pair_mask_from_msa_mask
@@ -62,6 +63,7 @@ __all__ = [
     "gated_pair_bias_attention",
     "get_float32_dot_precision",
     "layer_norm",
+    "masked_knn",
     "norm_projection",
     "outer_product_mean",
     "pair_bias_attention",
