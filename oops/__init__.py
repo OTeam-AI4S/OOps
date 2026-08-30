@@ -41,6 +41,7 @@ from .equivariant.tensor_product.tensor_product import tensor_product
 from .equivariant.tensor_product.weighted_tensor_product import weighted_tensor_product
 from .equivariant.tensor_product.weighted_tensor_product_csr_sum import weighted_tensor_product_csr_sum
 from .feedforward.transition.transition import transition
+from .geometry.knn.masked_knn import masked_knn
 from .losses.cross_entropy.cross_entropy import cross_entropy
 from .losses.smooth_lddt.smooth_lddt_loss import smooth_lddt_loss
 from .mask.pair_mask_from_msa_mask import pair_mask_from_msa_mask
@@ -53,6 +54,7 @@ from .normalization.layer_norm.layer_norm import layer_norm
 from .pair.factorized_linear.factorized_linear import factorized_linear
 from .pair.norm_projection.norm_projection import norm_projection
 from .pair.triangle_multiplication.triangle_multiplication import triangle_multiplication
+from .runtime import float32_dot_precision, get_float32_dot_precision, set_float32_dot_precision
 from .sparse.csr import CSRGraph, regular_csr_graph, validate_csr_metadata
 from .sparse.segment.segment_softmax_csr import segment_softmax_csr
 from .sparse.segment.segment_sum_csr import segment_sum_csr
@@ -73,9 +75,12 @@ __all__ = [
     "degree_dimension",
     "equivariant_tensor_product",
     "factorized_linear",
+    "float32_dot_precision",
     "gate_attention_output",
     "gated_pair_bias_attention",
+    "get_float32_dot_precision",
     "layer_norm",
+    "masked_knn",
     "norm_projection",
     "outer_product_mean",
     "pair_bias_attention",
@@ -86,6 +91,7 @@ __all__ = [
     "se3_basis",
     "segment_softmax_csr",
     "segment_sum_csr",
+    "set_float32_dot_precision",
     "smooth_lddt_loss",
     "spherical_harmonics",
     "tensor_product",
