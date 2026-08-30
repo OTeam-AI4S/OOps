@@ -21,8 +21,5 @@
 
 from __future__ import annotations
 
-PACKED_PAIR_MASK_BLOCK_TOKENS = 32
-
-__all__ = ["PACKED_PAIR_MASK_BLOCK_TOKENS"]
-
+MSA_LAYOUT_FIELDS = 8
 PAIR_LAYOUT_FIELDS = 5

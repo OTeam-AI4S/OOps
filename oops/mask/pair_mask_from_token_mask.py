@@ -24,7 +24,12 @@ from __future__ import annotations
 from danling.tensors import NestedTensor
 from torch import Tensor
 
+from oops.runtime import unsupported
+
+from ._metadata import _prepare_cuda_mask_operand
+from .native import _cpu_pair_mask_from_token_mask
 from .nested import _pair_mask_from_token_mask_nested
+from .triton import dense_pair_mask
 
 
 def pair_mask_from_token_mask(token_mask: Tensor | NestedTensor) -> Tensor | NestedTensor:
@@ -41,13 +46,13 @@ def pair_mask_from_token_mask(token_mask: Tensor | NestedTensor) -> Tensor | Nes
 
     Raises:
         ValueError: The dense rank or nested logical topology is malformed.
-        OOpsUnsupportedError: Nested storage is on an unsupported device
-            or its launch extent is unsupported.
+        OOpsUnsupportedError: Storage is on an unsupported device, layout, or
+            dtype, or its launch extent is unsupported.
 
     Notes:
-        Dense inputs accept any device and dtype supported by conversion to
-        bool. Nested inputs require CUDA storage and preserve sample topology.
-        Empty token elements produce empty pair elements.
+        Dense inputs accept CPU or strided CUDA floating, complex, integer, or
+        boolean tensors. Nested inputs require CUDA storage and preserve
+        sample topology. Empty token elements produce empty pair elements.
         Both representations support full-graph compilation. Outputs are
         non-differentiable.
 
@@ -61,6 +66,9 @@ def pair_mask_from_token_mask(token_mask: Tensor | NestedTensor) -> Tensor | Nes
     if not isinstance(token_mask, NestedTensor):
         if token_mask.dim() < 1:
             raise ValueError("pair_mask_from_token_mask token_mask must have at least one dimension")
-        dense_mask = token_mask.bool()
-        return dense_mask[..., :, None] & dense_mask[..., None, :]
+        if token_mask.is_cuda:
+            return dense_pair_mask(_prepare_cuda_mask_operand(token_mask, "pair_mask_from_token_mask"))
+        if token_mask.device.type == "cpu":
+            return _cpu_pair_mask_from_token_mask(token_mask)
+        raise unsupported("pair_mask_from_token_mask", "requires CPU or CUDA tensors", device=token_mask.device)
     return _pair_mask_from_token_mask_nested(token_mask)

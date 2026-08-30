@@ -21,8 +21,11 @@
 
 from __future__ import annotations
 
-from .ops import packed_pair_mask
+from .ops import dense_msa_pair_mask, dense_pair_mask, packed_msa_pair_mask, packed_pair_mask
 
 __all__ = [
+    "dense_msa_pair_mask",
+    "dense_pair_mask",
+    "packed_msa_pair_mask",
     "packed_pair_mask",
 ]
