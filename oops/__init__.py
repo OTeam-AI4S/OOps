@@ -55,6 +55,7 @@ from .normalization.layer_norm.layer_norm import layer_norm
 from .pair.factorized_linear.factorized_linear import factorized_linear
 from .pair.norm_projection.norm_projection import norm_projection
 from .pair.triangle_multiplication.triangle_multiplication import triangle_multiplication
+from .reduction.weighted_mean.weighted_mean import weighted_mean
 from .runtime import float32_dot_precision, get_float32_dot_precision, set_float32_dot_precision
 from .sparse.csr import CSRGraph, regular_csr_graph, validate_csr_metadata
 from .sparse.segment.segment_softmax_csr import segment_softmax_csr
@@ -104,6 +105,7 @@ __all__ = [
     "triangle_multiplication",
     "validate_atom_to_token",
     "validate_csr_metadata",
+    "weighted_mean",
     "weighted_tensor_product",
     "weighted_tensor_product_csr_sum",
 ]
