@@ -108,18 +108,7 @@ def has_dominant_weight(mass):
 
 @triton.jit
 def convex_sum(previous, previous_weight, values, weights, output_dtype: tl.constexpr = tl.float32):
-    result = previous * previous_weight + tl.sum(values * weights, 0)
-    overflow = tl.abs(result) == float("inf")
-    if output_dtype != tl.float32:
-        # A finite partial mean can exceed the storage range before FP32 overflows.
-        limit: tl.constexpr = (2.0 - 2.0**-output_dtype.fp_mantissa_width) * 2.0**output_dtype.exponent_bias
-        return tl.where(overflow, result, tl.clamp(result, -limit, limit, tl.PropagateNan.ALL))
-    overflowed = tl.max(overflow.to(tl.int32)) != 0 if len(result.shape) else overflow
-    if overflowed:
-        # Rounded normalized weights can make a finite convex combination overshoot.
-        bound = tl.maximum(tl.abs(previous), tl.max(tl.abs(values), 0))
-        result = tl.where(overflow, tl.where(result > 0, bound, -bound), result)
-    return result
+    return previous * previous_weight + tl.sum(values * weights, 0)
 
 
 @triton.jit

@@ -42,6 +42,7 @@ from .equivariant.tensor_product.weighted_tensor_product import weighted_tensor_
 from .equivariant.tensor_product.weighted_tensor_product_csr_sum import weighted_tensor_product_csr_sum
 from .feedforward.transition.transition import transition
 from .geometry.knn.masked_knn import masked_knn
+from .geometry.norm.smoothed_vector_norm import smoothed_vector_norm
 from .losses.cross_entropy.cross_entropy import cross_entropy
 from .losses.smooth_lddt.smooth_lddt_loss import smooth_lddt_loss
 from .mask.pair_mask_from_msa_mask import pair_mask_from_msa_mask
@@ -93,6 +94,7 @@ __all__ = [
     "segment_sum_csr",
     "set_float32_dot_precision",
     "smooth_lddt_loss",
+    "smoothed_vector_norm",
     "spherical_harmonics",
     "tensor_product",
     "token_pair_to_atom_window_gather",

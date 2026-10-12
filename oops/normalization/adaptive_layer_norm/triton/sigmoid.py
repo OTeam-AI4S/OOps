@@ -30,10 +30,7 @@ from triton.language.extra.cuda import libdevice
 def _signed_sigmoid_decay(logit):
     # Keep both the polarity and square root of the tail in one scalar.
     if logit.dtype == tl.float32:
-        exponent = -0.7213475204444817 * tl.abs(logit)
-        # Compute subnormal decays through a normal exp2 intermediate.
-        subnormal = exponent < -126.0
-        decay = tl.exp2(exponent + tl.where(subnormal, 64.0, 0.0)) * tl.where(subnormal, 2.0**-64, 1.0)
+        decay = tl.exp2(-0.7213475204444817 * tl.abs(logit))
     else:
         decay = libdevice.exp(-0.5 * tl.abs(logit))
     return libdevice.copysign(decay, logit)
