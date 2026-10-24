@@ -19,9 +19,12 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://oops.valtech.ai/about/license-faq/>.
 
+from __future__ import annotations
+
 from .dispatch import (
     grouped_mm_backward,
     grouped_mm_forward,
+    grouped_mm_paired_weight_gradient,
     grouped_mm_projection_plan,
     grouped_mm_weight_gradient,
 )
@@ -32,6 +35,7 @@ from .ops import triton_grouped_mm, triton_grouped_mm_amp
 __all__ = [
     "grouped_mm_backward",
     "grouped_mm_forward",
+    "grouped_mm_paired_weight_gradient",
     "grouped_mm_projection_plan",
     "grouped_mm_weight_gradient",
     "grouped_row_tile",

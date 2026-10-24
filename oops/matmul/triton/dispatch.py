@@ -35,39 +35,12 @@ from .profiles import SCHEDULE
 from .schedule import GroupedMMProblem, GroupedMMProjectionPlan, GroupedMMWeightPlan
 
 
-def _problem(
-    input: Tensor, weight: Tensor, input_strides: tuple[int, ...], weight_strides: tuple[int, ...]
-) -> GroupedMMProblem:
-    return GroupedMMProblem(
-        input.shape[0],
-        weight.shape[0],
-        input.shape[1],
-        weight.shape[1],
-        input.dtype,
-        input_strides[1] in (0, 1) and (weight_strides[1] in (0, 1) or weight_strides[2] in (0, 1)),
-    )
-
-
-def _projection_plan(problem: GroupedMMProblem, target: TargetDescriptor) -> GroupedMMProjectionPlan:
-    try:
-        return SCHEDULE.projection(problem, target)
-    except ValueError as error:
-        raise unsupported("grouped_mm", str(error)) from error
-
-
 def grouped_mm_projection_plan(problem: GroupedMMProblem, device: torch.device) -> GroupedMMProjectionPlan:
     return _projection_plan(problem, cuda_device_caps(device))
 
 
-def _weight_plan(
-    problem: GroupedMMProblem, target: TargetDescriptor, *, weight_tma: bool = False
-) -> GroupedMMWeightPlan:
-    try:
-        return SCHEDULE.weight_gradient(
-            problem, target, weight_tma=weight_tma, store_single_split=sm90._supports_target(target)
-        )
-    except ValueError as error:
-        raise unsupported("grouped_mm", str(error)) from error
+def _grouped_mm_weight_plan(problem: GroupedMMProblem, device: torch.device) -> GroupedMMWeightPlan:
+    return _weight_plan(problem, cuda_device_caps(device))
 
 
 def grouped_mm_forward(
@@ -78,10 +51,11 @@ def grouped_mm_forward(
     native_matmul_state: int,
     out: Tensor | None = None,
     *,
+    weight_tail: Tensor | None = None,
     prepared_dtype: torch.dtype | None = None,
     output_dtype: torch.dtype | None = None,
 ) -> Tensor:
-    r"""Raw projection into an optional contiguous prepared-dtype destination."""
+    r"""Raw projection with an optional second weight along the contraction axis."""
     dtype = prepared_dtype or input.dtype
     generic._require_precision(dtype, input_precision, native_matmul_state)
     device = input.device
@@ -94,7 +68,9 @@ def grouped_mm_forward(
             )
         if prepared_dtype is not None:
             input, weight = input.to(dtype), weight.to(dtype)
-        return _project(input, weight, row_offsets, input_precision, native_matmul_state, out, output_dtype)
+        return _project(
+            input, weight, row_offsets, input_precision, native_matmul_state, out, weight_tail, output_dtype
+        )
 
 
 def _launch_grouped_mm_amp_forward(
@@ -127,29 +103,13 @@ def _launch_grouped_mm_amp_forward(
             input_precision,
             native_matmul_state,
             None,
+            None,
         )
         return output, cast_input if keep_input else None, cast_weight if keep_weight else None
 
 
-def _project(input, weight, row_offsets, input_precision, native_matmul_state, out, output_dtype=None):
-    row_offsets = row_offsets.resolve_neg().contiguous()
-    target = cuda_device_caps(input.device)
-    tma = sm90._supports_tma_problem(target, input, weight.shape[1]) and sm90._supports_projection(
-        input, weight, out, before_resolve=True
-    )
-    if tma and (input.is_neg() or weight.is_neg()):
-        input, weight = input.resolve_neg(), weight.resolve_neg()
-        tma = sm90._supports_projection(input, weight, out)
-    if tma:
-        output = sm90._grouped_mm_forward(input, weight, row_offsets, input_precision, native_matmul_state, out)
-        return output if output_dtype is None else output.to(output_dtype)
-    problem = _problem(input, weight, input.stride(), weight.stride())
-    plan = _projection_plan(problem, target)
-    return generic._launch_forward(input, weight, row_offsets, input_precision, plan, out, output_dtype)
-
-
 def grouped_mm_weight_gradient(
-    grad_output: Tensor,
+    upstream: Tensor,
     input: Tensor,
     row_offsets: Tensor,
     input_precision: str,
@@ -159,61 +119,39 @@ def grouped_mm_weight_gradient(
     output_dtype: torch.dtype = torch.float32,
 ) -> Tensor:
     r"""Accumulate in FP32, then store in the output dtype or add to the owned FP32 accumulator."""
-    generic._require_precision(input.dtype, input_precision, native_matmul_state)
-    device = input.device
-    with cuda_device_context(device):
-        row_offsets = row_offsets.resolve_neg().contiguous()
-        target = cuda_device_caps(device)
-        tma = sm90._supports_tma_problem(target, input, grad_output.shape[1])
-        if tma and sm90._supports_weight_gradient(input, grad_output, accumulator, before_resolve=True):
-            return sm90._grouped_mm_weight_gradient(
-                grad_output.resolve_neg(),
-                input.resolve_neg(),
-                row_offsets,
-                input_precision,
-                native_matmul_state,
-                accumulator,
-                output_dtype=output_dtype,
-            )
-        tma_layout = tma and sm90._supports_weight_tiles(input, grad_output, before_resolve=True)
-        problem = GroupedMMProblem(
-            input.shape[0],
-            row_offsets.shape[0] - 1,
-            input.shape[1],
-            grad_output.shape[1],
-            input.dtype,
-            input.stride(1) in (0, 1) and grad_output.stride(1) in (0, 1),
-        )
-        tma_repack = tma_layout and not problem.unit_or_broadcast_channels
-        plan = _weight_plan(
-            replace(problem, unit_or_broadcast_channels=True) if tma_repack else problem,
-            target,
-            weight_tma=tma_layout,
-        )
-        use_weight_tiles = tma_layout and sm90._uses_weight_tiles(plan.config)
-        if tma_repack and not use_weight_tiles:
-            plan = _weight_plan(problem, target)
-        reduction_rows, num_stages = plan.config.reduction_rows, plan.config.num_stages
-        descriptors: tuple[TensorDescriptor | None, TensorDescriptor | None] = (None, None)
-        if use_weight_tiles:
-            input, grad_output = input.resolve_neg(), grad_output.resolve_neg()
-            reduction_rows, num_stages, descriptors = sm90._weight_tile(input, grad_output, plan.config)
-        return generic._launch_weight_gradients(
-            grad_output,
-            input,
-            row_offsets,
-            input_precision,
-            plan,
-            accumulator,
-            output_dtype,
-            reduction_rows=reduction_rows,
-            num_stages=num_stages,
-            descriptors=descriptors,
-        )
+    result = _grouped_mm_weight_gradients(
+        upstream, input, row_offsets, input_precision, native_matmul_state, accumulator, output_dtype=output_dtype
+    )
+    assert isinstance(result, Tensor)
+    return result
+
+
+def grouped_mm_paired_weight_gradient(
+    upstream: Tensor,
+    input: Tensor,
+    row_offsets: Tensor,
+    input_precision: str,
+    native_matmul_state: int,
+    accumulator: tuple[Tensor, Tensor] | None,
+    *,
+    output_dtype: torch.dtype,
+) -> tuple[Tensor, Tensor]:
+    result = _grouped_mm_weight_gradients(
+        upstream,
+        input,
+        row_offsets,
+        input_precision,
+        native_matmul_state,
+        accumulator,
+        output_dtype=output_dtype,
+        paired=True,
+    )
+    assert isinstance(result, tuple)
+    return result
 
 
 def grouped_mm_backward(
-    grad_output: Tensor,
+    upstream: Tensor,
     input: Tensor | None,
     weight: Tensor | None,
     row_offsets: Tensor | None,
@@ -228,37 +166,21 @@ def grouped_mm_backward(
     generic._require_precision(dtype, input_precision, native_matmul_state)
     if not live:
         return (
-            torch.zeros((1, 1), device=grad_output.device, dtype=input_dtype) if need_grad_input else None,
-            torch.zeros((1, 1, 1), device=grad_output.device, dtype=dtype) if need_grad_weight else None,
+            torch.zeros((1, 1), device=upstream.device, dtype=input_dtype) if need_grad_input else None,
+            torch.zeros((1, 1, 1), device=upstream.device, dtype=dtype) if need_grad_weight else None,
         )
     assert row_offsets is not None
     weight_transposed = weight.transpose(-2, -1) if weight is not None else None
-    if input is not None and weight_transposed is not None:
-        prepare_grad = (
-            grad_output.dtype == dtype
-            and grad_output.is_neg()
-            and sm90._supports_tma_problem(
-                cuda_device_caps(grad_output.device), grad_output, weight_transposed.shape[1]
-            )
-            and sm90._supports_projection(grad_output, weight_transposed, None, before_resolve=True)
-        )
-        prepare_offsets = not row_offsets.is_contiguous() or row_offsets.is_neg()
-        if prepare_grad or prepare_offsets:
-            with cuda_device_context(input.device):
-                if prepare_grad:
-                    grad_output = grad_output.resolve_neg()
-                if prepare_offsets:
-                    row_offsets = row_offsets.resolve_neg().contiguous()
     grad_weight = (
         grouped_mm_weight_gradient(
-            grad_output, input, row_offsets, input_precision, native_matmul_state, output_dtype=dtype
+            upstream, input, row_offsets, input_precision, native_matmul_state, output_dtype=dtype
         )
         if input is not None
         else None
     )
     grad_input = (
         grouped_mm_forward(
-            grad_output,
+            upstream,
             weight_transposed,
             row_offsets,
             input_precision,
@@ -269,3 +191,109 @@ def grouped_mm_backward(
         else None
     )
     return grad_input, grad_weight
+
+
+def _problem(
+    input: Tensor,
+    weight: Tensor,
+    input_strides: tuple[int, ...],
+    weight_strides: tuple[int, ...],
+    *,
+    weight_tail: Tensor | None = None,
+) -> GroupedMMProblem:
+    tail_unit = True if weight_tail is None else (weight_tail.stride(1) in (0, 1) or weight_tail.stride(2) in (0, 1))
+    return GroupedMMProblem(
+        input.shape[0],
+        weight.shape[0],
+        input.shape[1],
+        weight.shape[1],
+        input.dtype,
+        input_strides[1] in (0, 1) and (weight_strides[1] in (0, 1) or weight_strides[2] in (0, 1)) and tail_unit,
+    )
+
+
+def _projection_plan(problem: GroupedMMProblem, target: TargetDescriptor) -> GroupedMMProjectionPlan:
+    try:
+        return SCHEDULE.projection(problem, target)
+    except ValueError as error:
+        raise unsupported("grouped_mm", str(error)) from error
+
+
+def _weight_plan(
+    problem: GroupedMMProblem, target: TargetDescriptor, *, weight_tma: bool = False
+) -> GroupedMMWeightPlan:
+    try:
+        return SCHEDULE.weight_gradient(problem, target, weight_tma=weight_tma, store_single_split=True)
+    except ValueError as error:
+        raise unsupported("grouped_mm", str(error)) from error
+
+
+def _project(input, weight, row_offsets, input_precision, native_matmul_state, out, weight_tail, output_dtype=None):
+    del native_matmul_state
+    target = cuda_device_caps(input.device)
+    problem = _problem(input, weight, input.stride(), weight.stride(), weight_tail=weight_tail)
+    plan = _projection_plan(problem, target)
+    descriptors = sm90._projection_descriptors(target, input, weight, weight_tail, plan.config)
+    return generic._launch_forward(
+        input,
+        weight,
+        row_offsets,
+        input_precision,
+        plan,
+        out,
+        weight_tail,
+        output_dtype,
+        descriptors=descriptors,
+    )
+
+
+def _grouped_mm_weight_gradients(
+    upstream: Tensor,
+    input: Tensor,
+    row_offsets: Tensor,
+    input_precision: str,
+    native_matmul_state: int,
+    accumulator: Tensor | tuple[Tensor, Tensor] | None,
+    *,
+    output_dtype: torch.dtype,
+    paired: bool = False,
+) -> Tensor | tuple[Tensor, Tensor]:
+    generic._require_precision(input.dtype, input_precision, native_matmul_state)
+    device = input.device
+    with cuda_device_context(device):
+        target = cuda_device_caps(device)
+        tma_layout = sm90._supports_weight_tiles(target, input, upstream)
+        problem = GroupedMMProblem(
+            input.shape[0],
+            row_offsets.shape[0] - 1,
+            input.shape[1],
+            upstream.shape[1],
+            input.dtype,
+            input.stride(1) in (0, 1) and upstream.stride(1) in (0, 1),
+        )
+        tma_repack = tma_layout and not problem.unit_or_broadcast_channels
+        plan = _weight_plan(
+            replace(problem, unit_or_broadcast_channels=True) if tma_repack else problem,
+            target,
+            weight_tma=tma_layout,
+        )
+        use_weight_tiles = tma_layout and sm90._uses_weight_tiles(plan.config)
+        if tma_repack and not use_weight_tiles:
+            plan = _weight_plan(problem, target)
+        reduction_rows, num_stages = plan.config.reduction_rows, plan.config.num_stages
+        descriptors: tuple[TensorDescriptor | None, TensorDescriptor | None] = (None, None)
+        if use_weight_tiles:
+            reduction_rows, num_stages, descriptors = sm90._weight_tile(input, upstream, plan.config)
+        return generic._launch_weight_gradients(
+            upstream,
+            input,
+            row_offsets,
+            input_precision,
+            plan,
+            accumulator,
+            output_dtype,
+            paired,
+            reduction_rows=reduction_rows,
+            num_stages=num_stages,
+            descriptors=descriptors,
+        )

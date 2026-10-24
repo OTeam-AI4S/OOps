@@ -40,6 +40,8 @@ from .equivariant.tensor_product.instructions import TensorProductInstruction, d
 from .equivariant.tensor_product.tensor_product import tensor_product
 from .equivariant.tensor_product.weighted_tensor_product import weighted_tensor_product
 from .equivariant.tensor_product.weighted_tensor_product_csr_sum import weighted_tensor_product_csr_sum
+from .feedforward.swiglu.grouped_swiglu import grouped_swiglu
+from .feedforward.swiglu.swiglu import swiglu
 from .feedforward.transition.transition import transition
 from .geometry.knn.masked_knn import masked_knn
 from .geometry.norm.smoothed_vector_norm import smoothed_vector_norm
@@ -83,6 +85,7 @@ __all__ = [
     "gated_pair_bias_attention",
     "get_float32_dot_precision",
     "grouped_mm",
+    "grouped_swiglu",
     "layer_norm",
     "masked_knn",
     "norm_projection",
@@ -99,6 +102,7 @@ __all__ = [
     "smooth_lddt_loss",
     "smoothed_vector_norm",
     "spherical_harmonics",
+    "swiglu",
     "tensor_product",
     "token_pair_to_atom_window_gather",
     "token_to_atom_broadcast",

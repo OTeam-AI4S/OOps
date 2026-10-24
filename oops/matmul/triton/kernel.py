@@ -69,6 +69,11 @@ def _project_rows(
     OUTPUT_BLOCK: tl.constexpr,
     INPUT_BLOCK: tl.constexpr,
     PRECISION: tl.constexpr,
+    tail_ptr=None,
+    tail_group_stride=0,
+    tail_output_stride=0,
+    tail_input_stride=0,
+    PAIRED_WEIGHT: tl.constexpr = False,
     NEGATIVE_PRODUCT: tl.constexpr = False,
     INPUT_ROWS_BROADCAST: tl.constexpr = False,
 ):
@@ -105,6 +110,15 @@ def _project_rows(
                     + channels[:, None] * weight_input_stride
                     + columns[None, :] * weight_output_stride
                 )
+                if PAIRED_WEIGHT:
+                    half: tl.constexpr = INPUTS // 2
+                    tail_address = (
+                        tail_ptr
+                        + group.to(tl.int64) * tail_group_stride
+                        + (channels[:, None] - half) * tail_input_stride
+                        + columns[None, :] * tail_output_stride
+                    )
+                    address = tl.where(channels[:, None] < half, address, tail_address)
                 right_mask = (channels[:, None] < INPUTS) & (columns[None, :] < OUTPUTS)
                 right = tl.load(address, right_mask, other=0.0)
                 if PRECISION == "tf32":
@@ -149,15 +163,23 @@ def _group_split_counts(
 def _store_weight_gradient(
     result,
     output_ptr,
+    up_ptr,
     group,
     column,
     channel,
     INPUTS: tl.constexpr,
     OUTPUTS: tl.constexpr,
     ACCUMULATE: tl.constexpr,
+    PAIRED: tl.constexpr,
 ):
     active = (column < OUTPUTS) & (channel < INPUTS)
-    address = (group.to(tl.int64) * OUTPUTS + column) * INPUTS + channel
+    if PAIRED:
+        hidden: tl.constexpr = OUTPUTS // 2
+        gate = column < hidden
+        output_ptr = tl.where(gate, output_ptr, up_ptr)
+        address = (group.to(tl.int64) * hidden + tl.where(gate, column, column - hidden)) * INPUTS + channel
+    else:
+        address = (group.to(tl.int64) * OUTPUTS + column) * INPUTS + channel
     if ACCUMULATE:
         result += tl.load(output_ptr + address, active, other=0.0)
     tl.store(output_ptr + address, result, active)
@@ -193,6 +215,8 @@ def _weight_partials(
     USE_TMA: tl.constexpr,
     STORE_SINGLE_SPLIT: tl.constexpr,
     ACCUMULATE: tl.constexpr,
+    up_ptr=None,
+    PAIRED: tl.constexpr = False,
     NEGATIVE_PRODUCT: tl.constexpr = False,
 ):
     partial_row = tl.program_id(1)
@@ -265,7 +289,7 @@ def _weight_partials(
     if STORE_SINGLE_SPLIT and splits == 1:
         # This CTA owns the entire output tile for the expert.
         _store_weight_gradient(
-            result, output_ptr, group, columns[:, None], channels[None, :], INPUTS, OUTPUTS, ACCUMULATE
+            result, output_ptr, up_ptr, group, columns[:, None], channels[None, :], INPUTS, OUTPUTS, ACCUMULATE, PAIRED
         )
         return
     if STORE_SINGLE_SPLIT:
@@ -302,6 +326,8 @@ def _finish_weight_gradient(
     ACCUMULATE: tl.constexpr,
     ZERO_EMPTY: tl.constexpr = False,
     INT32_OFFSETS: tl.constexpr = False,
+    up_ptr=None,
+    PAIRED: tl.constexpr = False,
 ):
     rank = tl.program_id(0)
     if not STORE_SINGLE_SPLIT and not ZERO_EMPTY:
@@ -339,4 +365,4 @@ def _finish_weight_gradient(
         result += tl.load(
             partial_ptr + (preceding.to(tl.int64) + split) * partial_row_stride + local_tile * tile_area + entry,
         )
-    _store_weight_gradient(result, output_ptr, group, column, channel, INPUTS, OUTPUTS, ACCUMULATE)
+    _store_weight_gradient(result, output_ptr, up_ptr, group, column, channel, INPUTS, OUTPUTS, ACCUMULATE, PAIRED)
