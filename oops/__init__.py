@@ -50,6 +50,8 @@ from .losses.smooth_lddt.smooth_lddt_loss import smooth_lddt_loss
 from .mask.pair_mask_from_msa_mask import pair_mask_from_msa_mask
 from .mask.pair_mask_from_token_mask import pair_mask_from_token_mask
 from .matmul.grouped_mm import grouped_mm
+from .moe.moe_combine import moe_combine
+from .moe.moe_dispatch import moe_dispatch
 from .msa.categorical_projection.categorical_msa_projection import categorical_msa_projection
 from .msa.outer_product_mean.outer_product_mean import outer_product_mean
 from .msa.pair_weighted_average.pair_weighted_average import pair_weighted_average
@@ -88,6 +90,8 @@ __all__ = [
     "grouped_swiglu",
     "layer_norm",
     "masked_knn",
+    "moe_combine",
+    "moe_dispatch",
     "norm_projection",
     "outer_product_mean",
     "pair_bias_attention",
