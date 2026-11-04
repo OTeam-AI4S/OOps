@@ -19,6 +19,8 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://oops.valtech.ai/about/license-faq/>.
 
+from __future__ import annotations
+
 from oops.core import LaunchProfile
 
 from ..schedule import (
@@ -29,7 +31,9 @@ from ..schedule import (
 )
 
 WEIGHTS_FALLBACK = LaunchProfile[WeightsProblem, WeightsConfig](WeightsConfig(4, 32, 1))
+SPARSE_AFFINE_WORKSPACE_BYTES = 16 << 20
 PROJECTION_ROWS = (16, 32, 8)
+DENSE_AVERAGE_LAYOUT_CONFIG = (16, 128, 4)
 
 SEGMENTED_SOFTMAX_FALLBACK = LaunchProfile[SegmentedPairWeightedAverageProblem, SegmentedPairWeightedAverageConfig](
     SegmentedPairWeightedAverageConfig(16, 32, 4, 1, 2)

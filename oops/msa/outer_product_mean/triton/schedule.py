@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 from math import gcd, isqrt
-from typing import Generic, TypeVar
+from typing import Generic, TypeAlias, TypeVar
 
 import torch
 from torch import Tensor
@@ -46,6 +46,7 @@ from oops.core._math import _ceil_div, _next_power_of_two
 from oops.runtime import (
     CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ,
+    FLOAT32_DOT_IEEE,
     MIN_DOT_REDUCTION,
     dot_tile_shared_bytes,
     halved_dot_blocks,
@@ -53,6 +54,19 @@ from oops.runtime import (
     shared_memory_budget,
 )
 from oops.runtime.cuda import _grid_3d_fits
+
+SparseOuterProductMeanGradients: TypeAlias = tuple[
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +77,9 @@ class DualProjectionProblem:
     dtype: torch.dtype
 
     def __post_init__(self) -> None:
-        validate_positive_parameters(rows=self.rows, channels=self.channels, hidden=self.hidden)
+        validate_positive_parameters(rows=self.rows, hidden=self.hidden)
+        if self.channels < 0:
+            raise ValueError(f"channels must be non-negative; got {self.channels}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +116,7 @@ def _make_dual_projection_plan(
     ):
         return None
     block_hidden = config.block_channels or _next_power_of_two(problem.hidden)
-    block_reduction = max(MIN_DOT_REDUCTION, min(_next_power_of_two(problem.channels), configured_reduction))
+    block_reduction = max(MIN_DOT_REDUCTION, min(_next_power_of_two(max(problem.channels, 1)), configured_reduction))
     # Reserve registers for the inputs and normalization alongside the two FP32 accumulators.
     accumulator_elements = config.num_warps * 32 * 64
     tile = narrowed_dot_tile(
@@ -184,10 +200,9 @@ def _make_pair_weight_backward_plan(
     input_precision: str,
     shared_memory_bytes: int,
 ) -> PairWeightBackwardPlan | None:
-
     cells = problem.channels * problem.hidden
     widened_ieee = (
-        projection_dtype is torch.float32 and problem.dtype is not torch.float32 and input_precision == "ieee"
+        projection_dtype is torch.float32 and problem.dtype is not torch.float32 and input_precision == FLOAT32_DOT_IEEE
     )
     block_pairs = 32 if widened_ieee else 64
     num_stages = 2 if widened_ieee else 3
@@ -228,7 +243,6 @@ def _make_pair_tail_plan(
     config: CoreTileConfig,
     shared_memory_bytes: int,
 ) -> PairTailPlan | None:
-
     block_channels = config.block_channels
     block_hidden = config.block_reduction
     if (
@@ -306,7 +320,6 @@ def _make_pair_backward_plan(
     config: CoreTileConfig,
     shared_memory_bytes: int,
 ) -> PairBackwardPlan | None:
-
     block_hidden = config.block_channels
     if block_hidden is not None:
         block_hidden = min(block_hidden, max(16, _next_power_of_two(problem.hidden)))
@@ -349,38 +362,18 @@ def _make_pair_backward_plan(
     return plan if plan.grid_fits() else None
 
 
-def _pair_projection_grid(
-    pair_rows: int,
-    tokens: int,
-    block_rows: int,
-    feature_tiles: int,
-) -> tuple[tuple[int, int, int], bool, bool]:
-    row_grid = (_ceil_div(tokens, block_rows), pair_rows, feature_tiles)
-    pair_tiles = _ceil_div(pair_rows * tokens, block_rows)
-    if _grid_3d_fits(row_grid) and row_grid[0] * pair_rows * 8 <= pair_tiles * 9:
-        return row_grid, True, False
-    grid = (pair_tiles, feature_tiles, 1)
-    if _grid_3d_fits(grid):
-        return grid, False, False
-    programs = pair_tiles * feature_tiles
-    launch_rows = min(programs, CUDA_MAX_GRID_X)
-    return (launch_rows, _ceil_div(programs, launch_rows), 1), False, True
-
-
-def _core_config_is_legal(config: CoreTileConfig, required_blocks: tuple[int, ...]) -> bool:
-    return all(_is_power_of_two(value) for value in required_blocks) and config.num_warps in (1, 2, 4, 8)
-
-
-def _is_power_of_two(value: int) -> bool:
-    return value > 0 and value & (value - 1) == 0
-
-
 _ProblemT = TypeVar("_ProblemT")
+
+
 _ConfigT = TypeVar("_ConfigT")
 
+
 CHUNK_SAMPLE = 0
+
+
 CHUNK_MSA_START = 1
 CHUNK_DEPTH = 2
+
 CHUNK_TOKENS = 3
 CHUNK_QUERY_START = 4
 CHUNK_QUERY_COUNT = 5
@@ -455,7 +448,6 @@ class SegmentedOuterProductMeanProblem:
 
     @property
     def forward_pair_workspace_bytes(self) -> int:
-
         return (
             self.outer_pair_bytes
             + self.cast_outer_pair_bytes
@@ -579,24 +571,6 @@ class SegmentedOuterProductMeanPhaseProfile(Generic[_ProblemT, _ConfigT]):
     target_deltas: tuple[TargetProfile[LaunchProfileDelta[_ProblemT, _ConfigT]], ...] = ()
 
 
-def _select_segmented_config(
-    profile: SegmentedOuterProductMeanPhaseProfile[SegmentedOuterProductMeanProblem, SegmentedOuterProductMeanConfig],
-    problem: SegmentedOuterProductMeanProblem,
-    target: TargetDescriptor | None,
-) -> SegmentedOuterProductMeanConfig:
-    config = select_launch_config(problem, profile.generic, target=target, target_deltas=profile.target_deltas)
-    if config.min_tiles_per_program and target is not None:
-        multiprocessors = target.resources.multiprocessor_count
-        if multiprocessors is None:
-            return profile.generic.default
-        programs = multiprocessors * config.programs_per_multiprocessor
-        tile_elements = config.block_rows * config.block_columns
-        work_elements = problem.total_pair_cells * problem.hidden_channels**2
-        if work_elements < config.min_tiles_per_program * programs * tile_elements:
-            return profile.generic.default
-    return config
-
-
 @dataclass(frozen=True, slots=True)
 class SegmentedOuterProductMeanPlan:
     phase: SegmentedOuterProductMeanPhase
@@ -607,66 +581,6 @@ class SegmentedOuterProductMeanPlan:
 
     def grid_fits(self) -> bool:
         return 0 < self.grid[0] <= CUDA_MAX_GRID_X
-
-
-def _fit_segmented_row_reuse(
-    problem: SegmentedOuterProductMeanProblem,
-    phase: SegmentedOuterProductMeanPhase,
-    profile: SegmentedOuterProductMeanPhaseProfile,
-    config: SegmentedOuterProductMeanConfig,
-    programs: int,
-    target: TargetDescriptor | None,
-    pair_chunk: int,
-) -> tuple[SegmentedOuterProductMeanConfig, int]:
-    fallback = profile.generic.default
-    if config.block_rows <= fallback.block_rows or not any(rule.config is config for rule in profile.generic.rules):
-        return config, pair_chunk
-    if (
-        problem.num_samples != 1
-        or problem.hidden_channels % config.block_columns
-        or target is None
-        or "tf32_tensor_core" not in target.features
-    ):
-        return fallback, pair_chunk
-    tokens = isqrt(problem.total_pair_cells)
-    flattened = tokens * problem.hidden_channels
-    matrices: tuple[tuple[int, int], ...]
-    if phase is SegmentedOuterProductMeanPhase.OUTER:
-        matrices = ((flattened, flattened),)
-        query_unit = config.block_rows // gcd(config.block_rows, problem.hidden_channels)
-    elif phase is SegmentedOuterProductMeanPhase.COUNT:
-        matrices = ((tokens, tokens),)
-        query_unit = config.block_rows
-    elif phase is SegmentedOuterProductMeanPhase.PAIR_BACKWARD:
-        matrices = ((problem.total_pair_cells, problem.hidden_channels**2),)
-        query_unit = config.block_rows // gcd(config.block_rows, tokens)
-    else:
-        return fallback, pair_chunk
-    effective_chunk = pair_chunk
-    if problem.total_pair_cells > pair_chunk:
-        unit_cells = tokens * query_unit
-        effective_chunk = pair_chunk // unit_cells * unit_cells
-        if effective_chunk == 0 or tokens % query_unit:
-            return fallback, pair_chunk
-        if phase is SegmentedOuterProductMeanPhase.OUTER:
-            matrices = ((query_unit * problem.hidden_channels, flattened),)
-        elif phase is SegmentedOuterProductMeanPhase.COUNT:
-            matrices = ((query_unit, tokens),)
-        elif phase is SegmentedOuterProductMeanPhase.PAIR_BACKWARD:
-            matrices = ((unit_cells, problem.hidden_channels**2),)
-    for rows, columns in matrices:
-        if (
-            _ceil_div(rows, config.block_rows) * config.block_rows
-            > _ceil_div(rows, fallback.block_rows) * fallback.block_rows
-        ):
-            return fallback, pair_chunk
-        if _ceil_div(rows, config.block_rows) * _ceil_div(columns, config.block_columns) < programs:
-            return fallback, pair_chunk
-    budget = 47 * 1024 if target is None else shared_memory_budget(target)
-    staged = dot_tile_shared_bytes(
-        config.block_rows, config.block_reduction, config.block_columns, 4, 1, buffers=config.num_stages
-    )
-    return (config, effective_chunk) if staged <= budget else (fallback, pair_chunk)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -792,33 +706,11 @@ class SegmentedOuterProductMeanScheduleCatalog:
         raise ValueError(f"unknown segmented outer_product_mean phase: {phase}")
 
 
-def _portable_plan(
-    problem: SegmentedOuterProductMeanProblem,
-    phase: SegmentedOuterProductMeanPhase,
-    config: SegmentedOuterProductMeanConfig,
-) -> SegmentedOuterProductMeanPlan:
-    pair_chunk = max(1, config.workspace_bytes // problem.forward_pair_workspace_bytes)
-    return SegmentedOuterProductMeanPlan(phase, (1,), config, pair_chunk, problem.input_precision)
-
-
-def _portable_backward_plan(
-    problem: SegmentedOuterProductMeanProblem,
-    phase: SegmentedOuterProductMeanPhase,
-    config: SegmentedOuterProductMeanConfig,
-    needs: SegmentedOuterProductMeanBackwardNeeds,
-) -> SegmentedOuterProductMeanPlan:
-    static_bytes = problem.backward_static_workspace_bytes(needs)
-    pair_bytes = problem.backward_pair_workspace_bytes(needs)
-    pair_chunk = max(1, (config.workspace_bytes - static_bytes) // pair_bytes)
-    return SegmentedOuterProductMeanPlan(phase, (1,), config, pair_chunk, problem.input_precision)
-
-
 def _make_segmented_outer_product_mean_chunk_schedule(
     msa_sizes: torch.Tensor,
     pair_offsets: torch.Tensor,
     pair_budget: int,
 ) -> torch.Tensor:
-
     if (
         msa_sizes.device.type != "cpu"
         or msa_sizes.dtype is not torch.int64
@@ -886,7 +778,6 @@ def _make_segmented_outer_product_mean_wave_schedule(
     chunks: torch.Tensor,
     pair_budget: int,
 ) -> torch.Tensor:
-
     if (
         chunks.device.type != "cpu"
         or chunks.dtype is not torch.int64
@@ -921,6 +812,142 @@ class SegmentedOuterProductMeanWave:
     pair_start: int
     pair_count: int
     host_rows: tuple[tuple[int, ...], ...]
+
+
+def _descriptor_batches(
+    msa_sizes_cpu: Tensor, pair_offsets_cpu: Tensor, pair_budget: int
+) -> tuple[tuple[Tensor, tuple[SegmentedOuterProductMeanWave, ...]], ...]:
+    sizes = tuple((row[0], row[1]) for row in msa_sizes_cpu.tolist())
+    pair_offsets = tuple(pair_offsets_cpu.tolist())
+    # Retain only small, immutable host descriptors. Transfers use fresh pinned storage per call.
+    if len(sizes) + sum(tokens for _, tokens in sizes) <= 4096:
+        return _cached_descriptor_batches(sizes, pair_offsets, pair_budget)
+    return _segmented_outer_product_mean_descriptor_batches(sizes, pair_offsets, pair_budget)
+
+
+def _pair_projection_grid(
+    pair_rows: int,
+    tokens: int,
+    block_rows: int,
+    feature_tiles: int,
+) -> tuple[tuple[int, int, int], bool, bool]:
+    row_grid = (_ceil_div(tokens, block_rows), pair_rows, feature_tiles)
+    pair_tiles = _ceil_div(pair_rows * tokens, block_rows)
+    if _grid_3d_fits(row_grid) and row_grid[0] * pair_rows * 8 <= pair_tiles * 9:
+        return row_grid, True, False
+    grid = (pair_tiles, feature_tiles, 1)
+    if _grid_3d_fits(grid):
+        return grid, False, False
+    programs = pair_tiles * feature_tiles
+    launch_rows = min(programs, CUDA_MAX_GRID_X)
+    return (launch_rows, _ceil_div(programs, launch_rows), 1), False, True
+
+
+def _core_config_is_legal(config: CoreTileConfig, required_blocks: tuple[int, ...]) -> bool:
+    return all(_is_power_of_two(value) for value in required_blocks) and config.num_warps in (1, 2, 4, 8)
+
+
+def _is_power_of_two(value: int) -> bool:
+    return value > 0 and value & (value - 1) == 0
+
+
+def _select_segmented_config(
+    profile: SegmentedOuterProductMeanPhaseProfile[SegmentedOuterProductMeanProblem, SegmentedOuterProductMeanConfig],
+    problem: SegmentedOuterProductMeanProblem,
+    target: TargetDescriptor | None,
+) -> SegmentedOuterProductMeanConfig:
+    config = select_launch_config(problem, profile.generic, target=target, target_deltas=profile.target_deltas)
+    if config.min_tiles_per_program and target is not None:
+        multiprocessors = target.resources.multiprocessor_count
+        if multiprocessors is None:
+            return profile.generic.default
+        programs = multiprocessors * config.programs_per_multiprocessor
+        tile_elements = config.block_rows * config.block_columns
+        work_elements = problem.total_pair_cells * problem.hidden_channels**2
+        if work_elements < config.min_tiles_per_program * programs * tile_elements:
+            return profile.generic.default
+    return config
+
+
+def _fit_segmented_row_reuse(
+    problem: SegmentedOuterProductMeanProblem,
+    phase: SegmentedOuterProductMeanPhase,
+    profile: SegmentedOuterProductMeanPhaseProfile,
+    config: SegmentedOuterProductMeanConfig,
+    programs: int,
+    target: TargetDescriptor | None,
+    pair_chunk: int,
+) -> tuple[SegmentedOuterProductMeanConfig, int]:
+    fallback = profile.generic.default
+    if config.block_rows <= fallback.block_rows or not any(rule.config is config for rule in profile.generic.rules):
+        return config, pair_chunk
+    if (
+        problem.num_samples != 1
+        or problem.hidden_channels % config.block_columns
+        or target is None
+        or "tf32_tensor_core" not in target.features
+    ):
+        return fallback, pair_chunk
+    tokens = isqrt(problem.total_pair_cells)
+    flattened = tokens * problem.hidden_channels
+    matrices: tuple[tuple[int, int], ...]
+    if phase is SegmentedOuterProductMeanPhase.OUTER:
+        matrices = ((flattened, flattened),)
+        query_unit = config.block_rows // gcd(config.block_rows, problem.hidden_channels)
+    elif phase is SegmentedOuterProductMeanPhase.COUNT:
+        matrices = ((tokens, tokens),)
+        query_unit = config.block_rows
+    elif phase is SegmentedOuterProductMeanPhase.PAIR_BACKWARD:
+        matrices = ((problem.total_pair_cells, problem.hidden_channels**2),)
+        query_unit = config.block_rows // gcd(config.block_rows, tokens)
+    else:
+        return fallback, pair_chunk
+    effective_chunk = pair_chunk
+    if problem.total_pair_cells > pair_chunk:
+        unit_cells = tokens * query_unit
+        effective_chunk = pair_chunk // unit_cells * unit_cells
+        if effective_chunk == 0 or tokens % query_unit:
+            return fallback, pair_chunk
+        if phase is SegmentedOuterProductMeanPhase.OUTER:
+            matrices = ((query_unit * problem.hidden_channels, flattened),)
+        elif phase is SegmentedOuterProductMeanPhase.COUNT:
+            matrices = ((query_unit, tokens),)
+        elif phase is SegmentedOuterProductMeanPhase.PAIR_BACKWARD:
+            matrices = ((unit_cells, problem.hidden_channels**2),)
+    for rows, columns in matrices:
+        if (
+            _ceil_div(rows, config.block_rows) * config.block_rows
+            > _ceil_div(rows, fallback.block_rows) * fallback.block_rows
+        ):
+            return fallback, pair_chunk
+        if _ceil_div(rows, config.block_rows) * _ceil_div(columns, config.block_columns) < programs:
+            return fallback, pair_chunk
+    budget = 47 * 1024 if target is None else shared_memory_budget(target)
+    staged = dot_tile_shared_bytes(
+        config.block_rows, config.block_reduction, config.block_columns, 4, 1, buffers=config.num_stages
+    )
+    return (config, effective_chunk) if staged <= budget else (fallback, pair_chunk)
+
+
+def _portable_plan(
+    problem: SegmentedOuterProductMeanProblem,
+    phase: SegmentedOuterProductMeanPhase,
+    config: SegmentedOuterProductMeanConfig,
+) -> SegmentedOuterProductMeanPlan:
+    pair_chunk = max(1, config.workspace_bytes // problem.forward_pair_workspace_bytes)
+    return SegmentedOuterProductMeanPlan(phase, (1,), config, pair_chunk, problem.input_precision)
+
+
+def _portable_backward_plan(
+    problem: SegmentedOuterProductMeanProblem,
+    phase: SegmentedOuterProductMeanPhase,
+    config: SegmentedOuterProductMeanConfig,
+    needs: SegmentedOuterProductMeanBackwardNeeds,
+) -> SegmentedOuterProductMeanPlan:
+    static_bytes = problem.backward_static_workspace_bytes(needs)
+    pair_bytes = problem.backward_pair_workspace_bytes(needs)
+    pair_chunk = max(1, (config.workspace_bytes - static_bytes) // pair_bytes)
+    return SegmentedOuterProductMeanPlan(phase, (1,), config, pair_chunk, problem.input_precision)
 
 
 def _segmented_outer_product_mean_descriptor_batches(
@@ -958,14 +985,3 @@ def _segmented_outer_product_mean_descriptor_batches(
 
 
 _cached_descriptor_batches = lru_cache(maxsize=32)(_segmented_outer_product_mean_descriptor_batches)
-
-
-def _descriptor_batches(
-    msa_sizes_cpu: Tensor, pair_offsets_cpu: Tensor, pair_budget: int
-) -> tuple[tuple[Tensor, tuple[SegmentedOuterProductMeanWave, ...]], ...]:
-    sizes = tuple((row[0], row[1]) for row in msa_sizes_cpu.tolist())
-    pair_offsets = tuple(pair_offsets_cpu.tolist())
-    # Retain only small, immutable host descriptors. Transfers use fresh pinned storage per call.
-    if len(sizes) + sum(tokens for _, tokens in sizes) <= 4096:
-        return _cached_descriptor_batches(sizes, pair_offsets, pair_budget)
-    return _segmented_outer_product_mean_descriptor_batches(sizes, pair_offsets, pair_budget)

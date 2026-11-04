@@ -31,6 +31,8 @@ from oops.runtime import INT32_MAX, is_compiling, require_integer, require_shape
 
 from .sorting import stable_index_vector_sort
 from .triton.boundaries import _launch_sorted_row_boundaries
+from .triton.column_metadata import _column_sorted_metadata
+from .triton.sorting import _permute_vector_cuda
 
 _INDEX_DTYPES = (torch.int32, torch.int64)
 
@@ -54,6 +56,9 @@ class CSRGraph:
             available, otherwise from the terminal offset.
         check_invariants: Whether to inspect CUDA CSR contents. CPU contents
             are always validated.
+        transpose_offsets: Optional column boundaries ``(num_columns + 1,)``.
+        transpose_order: Optional CSR edge positions grouped by column. Together
+            these describe the transpose without changing payload order.
 
     Attributes:
         row_offsets: Edge boundaries for each row.
@@ -63,6 +68,8 @@ class CSRGraph:
         num_rows: Resolved integer row count.
         num_edges: Resolved integer edge count.
         check_invariants: Construction-time CUDA validation choice.
+        transpose_offsets: Optional edge boundaries for each column.
+        transpose_order: Optional CSR edge positions in column groups.
 
     Raises:
         TypeError: A supplied index field is not a torch tensor.
@@ -79,6 +86,9 @@ class CSRGraph:
         not validated. The dataclass is frozen, but tensors remain mutable;
         callers must keep their contents consistent. Instances compare by
         identity; compare tensor fields explicitly for value equality.
+        Transpose positions must be a permutation of all CSR edges, and each
+        column slice must contain exactly its edges. Their contents and their
+        agreement with ``column_indices`` are trusted, including on CPU.
         Unchecked CUDA construction preserves symbolic counts when the edge
         count is provided or inferred from an edge-aligned tensor.
 
@@ -97,6 +107,8 @@ class CSRGraph:
     num_rows: int | None = None
     num_edges: int | None = None
     check_invariants: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    transpose_offsets: Tensor | None = field(default=None, kw_only=True)
+    transpose_order: Tensor | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         _check_index_tensor(self.row_offsets, "row_offsets")
@@ -115,6 +127,7 @@ class CSRGraph:
             ("column_indices", self.column_indices),
             ("segment_ids", self.segment_ids),
             ("source_index", self.source_index),
+            ("transpose_order", self.transpose_order),
         ):
             if tensor is None:
                 continue
@@ -128,6 +141,16 @@ class CSRGraph:
             else:
                 require_shape(tensor.shape[0] == edges, f"{name} length must match num_edges")
 
+        if (self.transpose_offsets is None) != (self.transpose_order is None):
+            raise ValueError("transpose_offsets and transpose_order must be supplied together")
+        if self.transpose_offsets is not None:
+            _check_index_tensor(self.transpose_offsets, "transpose_offsets")
+            if self.transpose_offsets.ndim != 1:
+                raise ValueError("transpose_offsets must contain column boundaries")
+            require_shape(self.transpose_offsets.numel() > 0, "transpose_offsets must contain column boundaries")
+            if self.transpose_offsets.device != self.row_offsets.device:
+                raise ValueError("transpose_offsets must be on the same device as row_offsets")
+
         if edges is None:
             if self.check_invariants and self.row_offsets.is_cuda:
                 raise ValueError(
@@ -139,6 +162,8 @@ class CSRGraph:
 
         if self.check_invariants or self.row_offsets.device.type == "cpu":
             validate_csr_metadata(self.row_offsets, num_edges=edges, segment_ids=self.segment_ids)
+            if self.transpose_offsets is not None:
+                validate_csr_metadata(self.transpose_offsets, num_edges=edges)
 
     @classmethod
     def from_row_offsets(
@@ -177,7 +202,6 @@ class CSRGraph:
             >>> CSRGraph.from_row_offsets(torch.tensor([0, 2, 3])).num_edges
             3
         """
-
         return cls(
             row_offsets=row_offsets,
             column_indices=column_indices,
@@ -232,7 +256,6 @@ class CSRGraph:
             >>> graph.row_offsets.tolist(), graph.source_index.tolist()
             ([0, 1, 3], [1, 0, 2])
         """
-
         _check_index_tensor(row_index, "row_index")
         if row_index.dim() != 1:
             raise ValueError("row_index must have shape (num_edges,)")
@@ -248,36 +271,120 @@ class CSRGraph:
 
         edge_count = row_index.shape[0]
         rows = _infer_rows_from_edges(row_index, num_rows)
-        if row_index.device.type == "cpu":
-            _validate_cpu_rows(row_index, rows)
-            if not sort and (row_index[1:] < row_index[:-1]).any().item():
-                raise ValueError("row_index must be sorted when sort=False")
-
-        compiling_cuda = row_index.is_cuda and is_compiling()
-        ordered_rows = resolve_neg_for_layout(row_index) if compiling_cuda else row_index
-        if sort:
-            ordered_rows, order = stable_index_vector_sort(ordered_rows)
-            if column_index is not None:
-                if compiling_cuda:
-                    column_index = resolve_neg_for_layout(column_index)
-                column_index = column_index.index_select(0, order)
-            source_index: Tensor | None = order
-        else:
-            source_index = None
-
-        offset_dtype = (
-            torch.int32 if row_index.dtype == torch.int32 and guard_or_false(edge_count <= INT32_MAX) else torch.int64
+        row_offsets, column_indices, segment_ids, source_index = _build_row_metadata(
+            row_index, column_index, rows, sort=sort
         )
-        row_offsets = _row_boundaries(ordered_rows, rows, offset_dtype)
-        segment_ids = ordered_rows if sort else row_index
-
         return cls(
             row_offsets=row_offsets,
-            column_indices=column_index,
+            column_indices=column_indices,
             segment_ids=segment_ids,
             source_index=source_index,
             num_rows=rows,
             num_edges=edge_count,
+        )
+
+    @classmethod
+    def from_column_sorted_edges(
+        cls,
+        row_index: Tensor,
+        column_index: Tensor,
+        *,
+        num_rows: int,
+        num_columns: int,
+    ) -> CSRGraph:
+        r"""Build both CSR directions from edges already grouped by column.
+
+        Args:
+            row_index: Int32/int64 destination rows shaped ``(E,)``, in
+                ``[0, num_rows)``.
+            column_index: Same-device int32/int64 columns shaped ``(E,)``,
+                nondecreasing and in ``[0, num_columns)``.
+            num_rows: Nonnegative destination row count.
+            num_columns: Nonnegative value-bank column count.
+
+        Returns:
+            A ``CSRGraph`` with both edge groupings. ``source_index`` maps CSR
+            positions to the original edge payloads; ``transpose_order`` maps
+            column-grouped positions to CSR positions. Duplicate edges remain
+            separate. Row boundaries, segment ids, both order tensors, and
+            transpose boundaries use int64. Columns retain the input dtype.
+
+        Raises:
+            TypeError: An index operand is not a tensor.
+            ValueError: Shapes, index dtypes, devices, declared counts, or
+                checked CPU contents violate the contract.
+
+        Notes:
+            CPU contents are checked; CUDA contents are caller preconditions.
+            CUDA compilation supports dynamic edge counts.
+            Metadata storage is linear in E and the two axis counts. Rebuild
+            the graph when its edge topology changes, and keep its fields
+            consistent through operator backward calls.
+
+        Examples:
+            >>> import torch
+            >>> from oops import CSRGraph
+            >>> graph = CSRGraph.from_column_sorted_edges(
+            ...     torch.tensor([2, 0, 1]), torch.tensor([0, 0, 2]),
+            ...     num_rows=3, num_columns=3,
+            ... )
+            >>> graph.source_index.tolist(), graph.transpose_order.tolist()
+            ([1, 2, 0], [2, 0, 1])
+        """
+        _check_index_tensor(row_index, "row_index")
+        _check_index_tensor(column_index, "column_index")
+        if row_index.ndim != 1 or column_index.ndim != 1:
+            raise ValueError("row_index and column_index must have shape (num_edges,)")
+        if row_index.device != column_index.device:
+            raise ValueError("row_index and column_index must share a shape and device")
+        require_shape(
+            row_index.shape[0] == column_index.shape[0], "row_index and column_index must share a shape and device"
+        )
+        rows = _infer_rows_from_edges(row_index, num_rows)
+        columns = _infer_rows_from_edges(column_index, num_columns, name="num_columns")
+        if row_index.device.type == "cuda":
+            if is_compiling():
+                row_index = resolve_neg_for_layout(row_index)
+                column_index = resolve_neg_for_layout(column_index)
+            else:
+                row_index, column_index = row_index.resolve_neg(), column_index.resolve_neg()
+            order = stable_index_vector_sort(row_index)[1]
+            ids, csr_columns, inverse, offsets, boundaries = _column_sorted_metadata(
+                row_index, column_index, order, rows, columns
+            )
+            return cls(
+                row_offsets=offsets,
+                column_indices=csr_columns,
+                segment_ids=ids,
+                source_index=order,
+                transpose_offsets=boundaries,
+                transpose_order=inverse,
+                num_rows=rows,
+                num_edges=row_index.shape[0],
+            )
+        if column_index.device.type == "cpu":
+            _validate_cpu_rows(column_index, columns)
+            if (column_index[1:] < column_index[:-1]).any().item():
+                raise ValueError("column_index must be nondecreasing")
+        row_offsets, sorted_columns, ids, permutation = _build_row_metadata(
+            row_index.to(dtype=torch.int64), column_index, rows, sort=True
+        )
+        positions = torch.arange(column_index.shape[0], device=column_index.device, dtype=torch.int64)
+        assert permutation is not None
+        inverse = torch.empty_like(positions).scatter_(0, permutation, positions)
+        boundaries = torch.searchsorted(
+            column_index.resolve_neg().contiguous(),
+            torch.arange(columns + 1, device=column_index.device, dtype=torch.int64),
+        )
+        return cls(
+            row_offsets=row_offsets,
+            column_indices=sorted_columns,
+            segment_ids=ids,
+            source_index=permutation,
+            transpose_offsets=boundaries,
+            transpose_order=inverse,
+            num_rows=rows,
+            num_edges=row_index.shape[0],
         )
 
     def to(self, device: torch.device | str, *, non_blocking: bool = False) -> CSRGraph:
@@ -309,14 +416,18 @@ class CSRGraph:
             >>> graph.to("cpu").row_offsets.tolist()
             [0, 1]
         """
-
         target = torch.device(device)
         copy_non_blocking = non_blocking and target.type != "cpu"
+        transpose_offsets = self.transpose_offsets
         return CSRGraph(
-            row_offsets=self.row_offsets.to(device=target, non_blocking=copy_non_blocking),
+            row_offsets=_offsets_to_device(self.row_offsets, target, copy_non_blocking),
             column_indices=_to_device(self.column_indices, target, copy_non_blocking),
             segment_ids=_to_device(self.segment_ids, target, copy_non_blocking),
             source_index=_to_device(self.source_index, target, copy_non_blocking),
+            transpose_offsets=(
+                None if transpose_offsets is None else _offsets_to_device(transpose_offsets, target, copy_non_blocking)
+            ),
+            transpose_order=_to_device(self.transpose_order, target, copy_non_blocking),
             num_rows=self.num_rows,
             num_edges=self.num_edges,
         )
@@ -356,7 +467,6 @@ def regular_csr_graph(
         >>> graph.row_offsets.tolist()
         [0, 3, 6]
     """
-
     if dtype not in _INDEX_DTYPES:
         raise ValueError("dtype must be torch.int32 or torch.int64")
     rows = require_integer(num_rows, "num_rows")
@@ -430,7 +540,6 @@ def validate_csr_metadata(
         >>> row_ids = torch.tensor([0, 0, 1])
         >>> validate_csr_metadata(offsets, num_edges=3, segment_ids=row_ids)
     """
-
     _check_index_tensor(row_offsets, "row_offsets")
     if row_offsets.dim() != 1:
         raise ValueError("row_offsets must have shape (num_rows + 1,)")
@@ -555,7 +664,6 @@ def _csr_clause_stats(
     segment_ids: Tensor | None,
     destination_index: Tensor | None,
 ) -> Tensor:
-
     device = offsets.device
     zero = torch.zeros(1, device=device, dtype=torch.long)
     low_index = offsets.argmin().reshape(1)
@@ -632,6 +740,36 @@ def _row_boundaries(row_index: Tensor, num_rows: int, dtype: torch.dtype) -> Ten
     return buckets.cumsum(0, dtype=dtype)
 
 
+def _build_row_metadata(
+    row_index: Tensor, column_index: Tensor | None, rows: int, *, sort: bool
+) -> tuple[Tensor, Tensor | None, Tensor, Tensor | None]:
+    if row_index.device.type == "cpu":
+        _validate_cpu_rows(row_index, rows)
+        if not sort and (row_index[1:] < row_index[:-1]).any().item():
+            raise ValueError("row_index must be sorted when sort=False")
+
+    compiling_cuda = row_index.is_cuda and is_compiling()
+    ordered_rows = resolve_neg_for_layout(row_index) if compiling_cuda else row_index
+    order = None
+    if sort:
+        ordered_rows, order = stable_index_vector_sort(ordered_rows)
+        if column_index is not None:
+            if compiling_cuda:
+                column_index = resolve_neg_for_layout(column_index)
+            if column_index.is_cuda:
+                column_index = _permute_vector_cuda(column_index, order)
+            else:
+                column_index = column_index.index_select(0, order)
+
+    edge_count = row_index.shape[0]
+    offset_dtype = (
+        torch.int32 if row_index.dtype == torch.int32 and guard_or_false(edge_count <= INT32_MAX) else torch.int64
+    )
+    row_offsets = _row_boundaries(ordered_rows, rows, offset_dtype)
+    segment_ids = ordered_rows if sort else row_index
+    return row_offsets, column_index, segment_ids, order
+
+
 def _infer_rows_from_edges(row_index: Tensor, num_rows: int | None, *, name: str = "num_rows") -> int:
     if num_rows is not None:
         rows = require_integer(num_rows, name)
@@ -654,3 +792,9 @@ def _validate_cpu_rows(row_index: Tensor, num_rows: int) -> None:
 
 def _to_device(tensor: Tensor | None, device: torch.device | str, non_blocking: bool) -> Tensor | None:
     return None if tensor is None else tensor.to(device=device, non_blocking=non_blocking)
+
+
+def _offsets_to_device(offsets: Tensor, device: torch.device, non_blocking: bool) -> Tensor:
+    if offsets.device != device and offsets.layout is torch.strided and statically_known_true(offsets.stride(0) == 0):
+        return offsets[:1].to(device=device, non_blocking=non_blocking).expand(offsets.shape)
+    return offsets.to(device=device, non_blocking=non_blocking)

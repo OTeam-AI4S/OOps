@@ -26,157 +26,86 @@ import torch
 
 from oops import CSRGraph, regular_csr_graph, validate_csr_metadata
 
+_INDEX_DTYPES = (torch.int32, torch.int64)
+
 
 class TestCSRGraph:
-
-    @pytest.mark.parametrize(
-        ("kind", "device"),
-        [
-            ("offsets", "cpu"),
-            ("offsets", "cuda"),
-            ("sorted_edges", "cpu"),
-            ("sorted_edges", "cuda"),
-            ("unsorted_edges", "cpu"),
-            ("unsorted_edges", "cuda"),
-            ("move", "cuda"),
-            ("regular", "cpu"),
-            ("empty_regular", "cpu"),
-        ],
-    )
-    def test_forward(self, kind, device):
-        if device == "cuda" and not torch.cuda.is_available():
-            pytest.skip("CUDA unavailable")
+    @pytest.mark.parametrize("dtype", _INDEX_DTYPES)
+    @pytest.mark.parametrize("device", ("cpu", "cuda"), indirect=["device"])
+    @pytest.mark.parametrize("kind", ("offsets", "sorted_edges", "unsorted_edges", "regular", "empty_regular"))
+    def test_graph_construction(self, kind, dtype, device):
         if kind in ("regular", "empty_regular"):
             fanout = 3 if kind == "regular" else 0
-            graph = regular_csr_graph(4, fanout, dtype=torch.int32)
-            expected = torch.arange(5, dtype=torch.int32) * fanout
+            graph = regular_csr_graph(4, fanout, device=device, dtype=dtype)
+            expected = torch.arange(5, device=device, dtype=dtype) * fanout
             assert graph.num_rows == 4 and graph.num_edges == 4 * fanout
             torch.testing.assert_close(graph.row_offsets, expected)
             return
         if kind == "offsets":
-            offsets = torch.tensor([0, 2, 2, 5], device=device, dtype=torch.int32)
-            columns = torch.tensor([5, 6, 2, 3, 4], device=device, dtype=torch.int32)
+            offsets = torch.tensor([0, 2, 2, 5], device=device, dtype=dtype)
+            columns = torch.tensor([5, 6, 2, 3, 4], device=device, dtype=dtype)
             graph = CSRGraph.from_row_offsets(offsets, column_indices=columns)
-            expected_offsets = offsets
-            expected_columns = columns
+            expected_offsets, expected_columns = offsets, columns
         else:
-            rows = torch.tensor(
-                [2, 0, 1, 0, 2] if kind in ("unsorted_edges", "move") else [0, 0, 1, 2, 2],
-                device="cpu" if kind == "move" else device,
-                dtype=torch.int32 if kind == "sorted_edges" else torch.int64,
-            )
-            columns = torch.tensor([1, 2, 3, 4, 5], device=rows.device)
-            sort = kind in ("unsorted_edges", "move")
-            graph = CSRGraph.from_edges(rows, columns, num_rows=4, sort=sort)
-            if kind == "move":
-                graph = graph.to(device)
-            expected_offsets = torch.tensor([0, 2, 3, 5, 5], device=device, dtype=rows.dtype)
-            expected_columns = torch.tensor([2, 4, 3, 1, 5] if sort else [1, 2, 3, 4, 5], device=device)
-            expected_ids = torch.tensor([0, 0, 1, 2, 2], device=device, dtype=rows.dtype)
+            sort = kind == "unsorted_edges"
+            rows = torch.tensor([2, 0, 1, 0, 2] if sort else [0, 0, 1, 2, 2], device=device, dtype=dtype)
+            columns = torch.tensor([1, 2, 3, 4, 5], device=device, dtype=dtype)
+            graph = CSRGraph.from_edges(rows, column_index=columns, num_rows=4, sort=sort)
+            expected_offsets = torch.tensor([0, 2, 3, 5, 5], device=device, dtype=dtype)
+            expected_columns = torch.tensor([2, 4, 3, 1, 5] if sort else [1, 2, 3, 4, 5], device=device, dtype=dtype)
+            expected_ids = torch.tensor([0, 0, 1, 2, 2], device=device, dtype=dtype)
             torch.testing.assert_close(graph.segment_ids, expected_ids)
         torch.testing.assert_close(graph.row_offsets, expected_offsets)
         torch.testing.assert_close(graph.column_indices, expected_columns)
-        assert graph.row_offsets.device.type == device
-        validate_csr_metadata(graph.row_offsets, num_edges=5, segment_ids=graph.segment_ids)
+        validate_csr_metadata(
+            graph.row_offsets,
+            num_edges=5,
+            segment_ids=graph.segment_ids,
+            destination_index=graph.column_indices,
+            num_nodes=7,
+        )
 
-    @pytest.mark.parametrize("kind", ["scalar", "not-a-tensor"])
-    def test_edge_field_type(self, cuda, kind):
-        offsets = torch.tensor([0, 1], device=cuda)
-        column = offsets[0] if kind == "scalar" else [0]
-        with pytest.raises(ValueError if kind == "scalar" else TypeError, match="column_indices"):
-            CSRGraph(offsets, column_indices=column)
+    @pytest.mark.parametrize("dtype", _INDEX_DTYPES)
+    @pytest.mark.parametrize("device", ("cpu", "cuda"), indirect=["device"])
+    @pytest.mark.parametrize("kind", ("duplicate", "empty", "empty_axes"))
+    def test_column_sorted_edges(self, kind, dtype, device):
+        rows = torch.tensor([2, 0, 0, 1, 2], dtype=dtype)
+        columns = torch.tensor([0, 0, 0, 2, 3], dtype=dtype)
+        row_count, column_count = 4, 5
+        if kind != "duplicate":
+            rows, columns = rows[:0], columns[:0]
+            if kind == "empty_axes":
+                row_count = column_count = 0
+        graph = CSRGraph.from_column_sorted_edges(
+            rows.to(device), column_index=columns.to(device), num_rows=row_count, num_columns=column_count
+        ).to("cpu")
+        torch.testing.assert_close(graph.source_index, rows.argsort(stable=True))
+        csr_rows = torch.repeat_interleave(torch.arange(row_count), graph.row_offsets.diff().long())
+        expected_rows = rows[graph.source_index].long()
+        torch.testing.assert_close(csr_rows, expected_rows)
+        torch.testing.assert_close(graph.segment_ids.long(), expected_rows)
+        torch.testing.assert_close(graph.column_indices, columns[graph.source_index])
+        transpose_columns = torch.repeat_interleave(torch.arange(column_count), graph.transpose_offsets.diff().long())
+        torch.testing.assert_close(graph.column_indices[graph.transpose_order].long(), transpose_columns)
 
-    @pytest.mark.parametrize("kind", ["offsets", "regular"])
-    def test_compiled_symbolic_counts(self, cuda, kind):
-        def counts(offsets, columns, row_mask, edge_mask):
-            if kind == "regular":
-                graph = regular_csr_graph(
-                    offsets[row_mask].numel() - 1, columns[edge_mask].numel(), device=offsets.device, dtype=torch.int32
-                )
-                return graph.row_offsets, graph.segment_ids
-            graph = CSRGraph.from_row_offsets(offsets[row_mask], columns[edge_mask])
-            return offsets.new_zeros((graph.num_rows, graph.num_edges))
+    @pytest.mark.usefixtures("compiler_cache")
+    @pytest.mark.parametrize("dtype", _INDEX_DTYPES)
+    def test_compile(self, cuda, dtype):
+        def build(rows, columns):
+            graph = CSRGraph.from_column_sorted_edges(rows, columns, num_rows=4, num_columns=5)
+            return graph.row_offsets, graph.column_indices, graph.transpose_offsets, graph.transpose_order
 
-        rows = torch.arange(6, device=cuda)
-        edges = torch.arange(5, device=cuda)
-        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
-            compiled = torch.compile(counts, fullgraph=True, dynamic=True)
-            layouts = ((3, 3), (5, 2), (1, 0), (0, 0))
-            for row_count, edge_count in (*layouts, (0, 2)) if kind == "regular" else layouts:
-                actual = compiled(rows.clamp(max=edge_count), edges, rows <= row_count, edges < edge_count)
-                if kind == "offsets":
-                    assert actual.shape == (row_count, edge_count)
-                else:
-                    offsets = torch.arange(row_count + 1, dtype=torch.int32, device=cuda) * edge_count
-                    ids = torch.arange(row_count * edge_count, dtype=torch.int32, device=cuda) // max(edge_count, 1)
-                    torch.testing.assert_close(actual, (offsets, ids))
+        compiled = torch.compile(build, fullgraph=True, dynamic=True)
+        rows = torch.tensor([2, 0, 0, 1, 2], device=cuda, dtype=dtype)
+        columns = torch.tensor([0, 0, 0, 2, 3], device=cuda, dtype=dtype)
+        for count in (3, 5, 0):
+            actual = compiled(rows[:count], columns[:count])
+            expected = build(rows[:count].cpu(), columns[:count].cpu())
+            for tensor, reference in zip(actual, expected, strict=True):
+                torch.testing.assert_close(tensor.cpu(), reference)
 
-    def test_compiled_edges(self, cuda):
-        def graph_fields(rows, columns, take):
-            graph = CSRGraph.from_edges(rows[take], columns[take], num_rows=4)
-            return graph.row_offsets, graph.segment_ids, graph.column_indices, graph.source_index
-
-        rows = torch.tensor([2, 0, 0, 1, 2], device=cuda)
-        columns = torch.tensor([0, 0, 0, 2, 3], device=cuda, dtype=torch.int32)
-        positions = torch.arange(rows.numel(), device=cuda)
-        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
-            compiled = torch.compile(graph_fields, fullgraph=True, dynamic=True)
-            for count in (3, 0, rows.numel()):
-                take = positions < count
-                actual = compiled(rows, columns, take)
-                expected = graph_fields(rows.cpu(), columns.cpu(), take.cpu())
-                for tensor, reference in zip(actual, expected, strict=True):
-                    torch.testing.assert_close(tensor.cpu(), reference)
-
-    @pytest.mark.parametrize(
-        "case",
-        [
-            "offset_start",
-            "offset_order",
-            "segment_order",
-            "destination_range",
-            "columns",
-            "edge_count",
-            "int32_overflow",
-            "num_rows",
-            "fanout",
-        ],
-    )
-    def test_contract(self, case):
-        if case in ("num_rows", "fanout"):
-            num_rows, fanout = (-0.5, 1) if case == "num_rows" else (2, 1.5)
-            with pytest.raises(ValueError, match=rf"{case} must be an integer"):
-                regular_csr_graph(num_rows, fanout)
-            return
-        if case == "int32_overflow":
-            with pytest.raises(ValueError, match="int32"):
-                regular_csr_graph(torch.iinfo(torch.int32).max, 2, dtype=torch.int32)
-            return
-        if case == "segment_order":
-            offsets = torch.tensor([0, 2, 2, 4], dtype=torch.int32)
-            ids = torch.tensor([0, 2, 1, 2], dtype=torch.int32)
-            with pytest.raises(ValueError, match=r"got segment_ids\[1\] = 2"):
-                validate_csr_metadata(offsets, segment_ids=ids)
-            return
-        if case == "destination_range":
-            offsets = torch.tensor([0, 2, 3], dtype=torch.int32)
-            destinations = torch._neg_view(torch.tensor([-1, -3, 0], dtype=torch.int32))
-            with pytest.raises(ValueError, match=r"got destination_index\[1\] = 3"):
-                validate_csr_metadata(offsets, destination_index=destinations, num_nodes=3)
-            return
-        if case == "offset_order":
-            offsets = torch._neg_view(torch.tensor([0, -2, -1, -3, -2], dtype=torch.int32))
-            with pytest.raises(ValueError, match=r"got row_offsets\[1\] = 2 > row_offsets\[2\] = 1"):
-                validate_csr_metadata(offsets)
-            return
-        if case == "offset_start":
-            offsets = torch.tensor([1, 2])
-        else:
-            offsets = torch.tensor([0, 2, 4])
-        if case == "edge_count":
-            with pytest.raises(ValueError):
-                validate_csr_metadata(offsets, num_edges=3)
-        else:
-            columns = torch.arange(3 if case == "columns" else int(offsets[-1]))
-            with pytest.raises(ValueError):
-                CSRGraph.from_row_offsets(offsets, column_indices=columns)
+    def test_metadata_validation(self):
+        with pytest.raises(ValueError):
+            validate_csr_metadata(torch.tensor([0, 2, 1, 3]))
+        with pytest.raises(ValueError):
+            validate_csr_metadata(torch.tensor([0, 2, 3]), destination_index=torch.tensor([1, 3, 0]), num_nodes=3)

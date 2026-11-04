@@ -30,6 +30,30 @@ from .indexing import bounded_edge_offset, feature_storage_offset, load_csr_feat
 
 
 @triton.jit
+def _merge_partials(
+    partial_ptr,
+    output_ptr,
+    features,
+    reduction: tl.constexpr,
+    segment_parts: tl.constexpr,
+    block_features: tl.constexpr,
+):
+    segment = tl.program_id(0).to(tl.int64)
+    columns = tl.program_id(1) * block_features + tl.arange(0, block_features)
+    parts = tl.arange(0, segment_parts)
+    partial = tl.load(
+        partial_ptr + (segment * segment_parts + parts[:, None]) * features + columns[None, :],
+        mask=(columns < features)[None, :],
+        other=0,
+    )
+    if reduction == "max":
+        value = tl.max(partial, 0)
+    else:
+        value = tl.sum(partial, 0)
+    tl.store(output_ptr + segment * features + columns, value, mask=columns < features)
+
+
+@triton.jit
 def long_start_bucket(offsets_ptr, num_edges, num_segments, bucket, threshold: tl.constexpr):
     # A qualifying row belongs to the bucket floor(start / threshold).
     edge = (bucket + 1) * threshold - 1

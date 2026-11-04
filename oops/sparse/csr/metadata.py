@@ -29,6 +29,7 @@ from oops.runtime import INT32_MAX, is_compiling, require_integer, require_shape
 
 from .graph import CSRGraph, validate_csr_metadata
 from .layout import edge_rows_with_features, narrow_edge_rows
+from .triton.metadata import edge_row_ids
 
 INDEX_DTYPES = (torch.int32, torch.int64)
 
@@ -135,8 +136,20 @@ def canonical_segment_ids(
         num_edges = edge_rows_with_features(num_edges, feature_shape)
         if ids is not None:
             ids = narrow_edge_rows(ids, num_edges)
-    positions = torch.arange(num_edges, device=row_offsets.device, dtype=torch.int64)
     narrow = statically_known_true(row_offsets.numel() - 1 <= INT32_MAX)
+    if row_offsets.is_cuda:
+        if ids is None:
+            out_dtype = torch.int32 if row_offsets.dtype == torch.int32 and narrow else torch.int64
+        else:
+            out_dtype = ids.dtype if narrow else torch.int64
+        return edge_row_ids(
+            row_offsets,
+            num_edges,
+            dtype=out_dtype,
+            require_endpoint_coverage=True,
+            segment_ids=ids,
+        )
+    positions = torch.arange(num_edges, device=row_offsets.device, dtype=torch.int64)
     if ids is None:
         ids = torch.searchsorted(
             row_offsets[1:],

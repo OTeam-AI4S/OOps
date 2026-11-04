@@ -26,24 +26,27 @@ from torch import Tensor
 from torch._prims_common import is_contiguous_or_false
 
 from oops.runtime import (
-    FLOAT32_DOT_TF32X3,
     HALF_DTYPES,
     NativeMatmulDomain,
     captured_native_matmul_precision_state,
     copy_cuda_operand,
-    native_matmul_domain,
     require_native_matmul_precision_state,
     triton_dot_precision,
+    triton_matmul_domain,
 )
 
-_PAIR_WEIGHTED_AVERAGE_NATIVE_BASE_DOMAINS = int(NativeMatmulDomain.FP32)
+_PAIR_WEIGHTED_AVERAGE_NATIVE_BASE_DOMAINS = int(NativeMatmulDomain.FP32 | NativeMatmulDomain.TRITON_FP32)
+
+
+def _native_autocast_dtype(dtype: torch.dtype, target: torch.dtype | None) -> torch.dtype:
+    return target if target is not None and dtype.is_floating_point and dtype != torch.float64 else dtype
 
 
 def _resolve_pair_weighted_average_precisions(dtype: torch.dtype) -> tuple[str, int]:
-    domains = _PAIR_WEIGHTED_AVERAGE_NATIVE_BASE_DOMAINS | int(native_matmul_domain(dtype))
+    domains = _PAIR_WEIGHTED_AVERAGE_NATIVE_BASE_DOMAINS | int(triton_matmul_domain(dtype))
     native_matmul_state = captured_native_matmul_precision_state(domains)
     return (
-        triton_dot_precision(dtype, FLOAT32_DOT_TF32X3, native_matmul_state),
+        triton_dot_precision(dtype, None, native_matmul_state),
         native_matmul_state,
     )
 

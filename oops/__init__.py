@@ -63,6 +63,7 @@ from .pair.triangle_multiplication.triangle_multiplication import triangle_multi
 from .reduction.weighted_mean.weighted_mean import weighted_mean
 from .runtime import float32_dot_precision, get_float32_dot_precision, set_float32_dot_precision
 from .sparse.csr import CSRGraph, regular_csr_graph, validate_csr_metadata
+from .sparse.indexed.indexed_sum import indexed_sum
 from .sparse.segment.segment_softmax_csr import segment_softmax_csr
 from .sparse.segment.segment_sum_csr import segment_sum_csr
 
@@ -88,6 +89,7 @@ __all__ = [
     "get_float32_dot_precision",
     "grouped_mm",
     "grouped_swiglu",
+    "indexed_sum",
     "layer_norm",
     "masked_knn",
     "moe_combine",

@@ -19,6 +19,8 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://oops.valtech.ai/about/license-faq/>.
 
+from __future__ import annotations
+
 from dataclasses import replace
 
 import torch
@@ -37,8 +39,8 @@ from . import generic
 _SM80 = TargetSelector(backend="cuda", architectures=("sm80",))
 
 PROJECTION_ROWS_TARGETS = (TargetProfile(_SM80, (64, 64, 16)),)
-DENSE_CONTRACTION_LAYOUT_TARGETS = (TargetProfile(_SM80, (16, 128)),)
-DENSE_AVERAGE_LAYOUT_TARGETS = (TargetProfile[tuple[int, int, int] | None](_SM80, (16, 128, 4)),)
+SPARSE_AFFINE_WORKSPACE_TARGETS = (TargetProfile(_SM80, 64 << 20),)
+DENSE_AVERAGE_LAYOUT_TARGETS = (TargetProfile[tuple[int, int, int]](_SM80, (16, 128, 4)),)
 
 WEIGHTS_TARGETS = (
     TargetProfile(
