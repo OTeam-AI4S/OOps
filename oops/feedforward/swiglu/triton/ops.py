@@ -23,14 +23,13 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor
+from torch._subclasses.fake_tensor import is_fake
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from oops.matmul.triton import resolve_grouped_mm_precisions
 from oops.runtime import (
-    captured_native_matmul_precision_state,
     compact_shape,
     empty_contiguous,
-    native_matmul_domain,
     needs_grad,
     plain_tensor_call,
     require_native_matmul_precision_state,
@@ -39,6 +38,7 @@ from oops.runtime import (
 )
 
 from .generic import (
+    ActivationConsumer,
     _backward_impl,
     _forward_impl,
     _prepare_input,
@@ -65,6 +65,7 @@ def _forward(
 
 @_forward.register_fake
 def _forward_fake(input, gate_weight, up_weight, down_weight, row_offsets, precision, state, deferred_dtype):
+    del gate_weight, up_weight, down_weight, row_offsets, precision, state
     return empty_contiguous(input.shape, device=input.device, dtype=deferred_dtype or input.dtype)
 
 
@@ -73,14 +74,14 @@ def _forward_fake(input, gate_weight, up_weight, down_weight, row_offsets, preci
     mutates_args=(),
     device_types="cuda",
     schema=(
-        "(Tensor grad, Tensor input, Tensor gate_weight, Tensor up_weight, Tensor down_weight, "
+        "(Tensor upstream, Tensor input, Tensor gate_weight, Tensor up_weight, Tensor down_weight, "
         "Tensor? row_offsets, str precision, int state, ScalarType? deferred_dtype, "
         "bool need_input, bool need_gate_weight, "
         "bool need_up_weight, bool need_down_weight) -> (Tensor?, Tensor?, Tensor?, Tensor?)"
     ),
 )
 def _backward(
-    grad: Tensor,
+    upstream: Tensor,
     input: Tensor,
     gate_weight: Tensor,
     up_weight: Tensor,
@@ -95,7 +96,7 @@ def _backward(
     need_down_weight: bool,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
     dx, dg, du, dd = _backward_impl(
-        grad,
+        upstream,
         input,
         gate_weight,
         up_weight,
@@ -116,8 +117,9 @@ def _backward(
 
 @_backward.register_fake
 def _backward_fake(
-    grad, input, gate_weight, up_weight, down_weight, row_offsets, precision, state, deferred_dtype, *needs
+    upstream, input, gate_weight, up_weight, down_weight, row_offsets, precision, state, deferred_dtype, *needs
 ):
+    del upstream, row_offsets, precision, state, deferred_dtype
     live = _live(input, gate_weight)
     return tuple(
         value.new_empty(compact_shape(value.shape, live)) if needed else None
@@ -126,11 +128,12 @@ def _backward_fake(
 
 
 def _setup_context(ctx, inputs, output):
+    del output
     input, gate_weight, up_weight, down_weight, row_offsets = inputs[:5]
     ctx.empty_metadata = None
     ctx.up_metadata = None
     ctx.down_metadata = None
-    if statically_known_true((input.numel() == 0) | (gate_weight.numel() == 0)):
+    if not is_fake(input) and statically_known_true((input.numel() == 0) | (gate_weight.numel() == 0)):
         ctx.empty_metadata = tuple((source.shape, source.dtype) for source in inputs[:4])
     else:
         need_input, need_gate, need_up, need_down = ctx.needs_input_grad[:4]
@@ -146,26 +149,36 @@ def _setup_context(ctx, inputs, output):
     ctx.set_materialize_grads(False)
 
 
-def _autograd_backward(ctx, grad):
+def _autograd_backward(ctx, upstream):
     if torch.is_grad_enabled():
         raise unsupported("swiglu", "does not support higher-order AD")
-    if grad is None:
+    if upstream is None:
         return (None,) * 8
     if ctx.empty_metadata is not None:
         require_native_matmul_precision_state("swiglu", ctx.state)
         gradients = tuple(
-            torch.zeros((), dtype=dtype, device=grad.device).expand(shape) if needed else None
+            torch.zeros((), dtype=dtype, device=upstream.device).expand(shape) if needed else None
             for (shape, dtype), needed in zip(ctx.empty_metadata, ctx.needs_input_grad[:4], strict=True)
         )
         return *gradients, None, None, None, None
     input, gate_weight, up_weight, down_weight, row_offsets = ctx.saved_tensors
     if up_weight is None:
         shape, dtype = ctx.up_metadata
-        up_weight = torch.empty((), device=grad.device, dtype=dtype).expand(shape)
+        up_weight = torch.empty((), device=upstream.device, dtype=dtype).expand(shape)
     if down_weight is None:
         shape, dtype = ctx.down_metadata
-        down_weight = torch.empty((), device=grad.device, dtype=dtype).expand(shape)
-    args = (grad, input, gate_weight, up_weight, down_weight, row_offsets, ctx.precision, ctx.state, ctx.deferred_dtype)
+        down_weight = torch.empty((), device=upstream.device, dtype=dtype).expand(shape)
+    args = (
+        upstream,
+        input,
+        gate_weight,
+        up_weight,
+        down_weight,
+        row_offsets,
+        ctx.precision,
+        ctx.state,
+        ctx.deferred_dtype,
+    )
     needs = ctx.needs_input_grad[:4]
     grads = _backward_impl(*args, needs) if ctx.plain else _backward(*args, *needs)
     operands = input, gate_weight, up_weight, down_weight
@@ -180,18 +193,6 @@ for _op in ("_swiglu_forward_cuda", "_swiglu_backward_cuda"):
     _NEGATIVE_DISPATCH.impl(_op, torch.library.fallthrough_kernel)
 
 
-class _SwiGLU(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, *inputs):
-        _setup_context(ctx, inputs, None)
-        ctx.plain = True
-        return _forward_impl(*inputs)
-
-    @staticmethod
-    def backward(ctx, grad):
-        return _autograd_backward(ctx, grad)
-
-
 def run_swiglu(
     input: Tensor,
     gate_weight: Tensor,
@@ -201,19 +202,12 @@ def run_swiglu(
     *,
     dtype: torch.dtype,
 ) -> Tensor:
-    if row_offsets is None:
-        # FP16 accumulation can require widening dW operands to FP32.
-        domains = native_matmul_domain(dtype) | native_matmul_domain(torch.float32)
-        precision, state = "native", captured_native_matmul_precision_state(domains)
-    else:
-        precision, state = resolve_grouped_mm_precisions(dtype)
+    precision, state = resolve_grouped_mm_precisions(dtype)
     values = input, gate_weight, up_weight, down_weight
     nonempty = statically_known_true((input.numel() > 0) & (gate_weight.numel() > 0))
     deferred_dtype = None
     if nonempty:
-        values = (_prepare_input(input, dtype), *(value.to(dtype) for value in values[1:]))
-        if row_offsets is not None:
-            row_offsets = row_offsets.contiguous()
+        values = (_prepare_input(input, dtype), gate_weight.to(dtype), up_weight.to(dtype), down_weight.to(dtype))
     elif any(value.dtype != dtype for value in values):
         deferred_dtype = dtype
     operands = (*values, row_offsets)
@@ -223,3 +217,47 @@ def run_swiglu(
     else:
         result = _forward(*args)
     return result.reshape(input.shape) if nonempty else result
+
+
+def grouped_swiglu_backward(
+    upstream: Tensor,
+    input: Tensor,
+    gate_weight: Tensor,
+    up_weight: Tensor,
+    down_weight: Tensor,
+    row_offsets: Tensor,
+    needs: tuple[bool, bool, bool, bool],
+    *,
+    activation_consumer: ActivationConsumer | None = None,
+) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
+    r"""Return grouped adjoints with FP32 weight gradients for routed accumulation."""
+    precision, state = resolve_grouped_mm_precisions(input.dtype)
+    gradients = _backward_impl(
+        upstream,
+        input,
+        gate_weight,
+        up_weight,
+        down_weight,
+        row_offsets,
+        precision,
+        state,
+        None,
+        needs,
+        activation_consumer=activation_consumer,
+        weight_adjoint_dtype=torch.float32,
+    )
+    operands = input, gate_weight, up_weight, down_weight
+    dx, dg, du, dd = restore_compact_gradients(gradients, operands, _live(input, gate_weight))
+    return dx, dg, du, dd
+
+
+class _SwiGLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, *inputs):
+        _setup_context(ctx, inputs, None)
+        ctx.plain = True
+        return _forward_impl(*inputs)
+
+    @staticmethod
+    def backward(ctx, upstream):
+        return _autograd_backward(ctx, upstream)

@@ -19,6 +19,8 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://oops.valtech.ai/about/license-faq/>.
 
-from .ops import run_swiglu
+from __future__ import annotations
 
-__all__ = ["run_swiglu"]
+from .ops import grouped_swiglu_backward, run_swiglu
+
+__all__ = ["grouped_swiglu_backward", "run_swiglu"]

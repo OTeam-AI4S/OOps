@@ -28,41 +28,41 @@ import torch
 from torch import Tensor
 from torch._prims_common import is_contiguous
 
-from oops.core._math import _ceil_div
-from oops.feedforward.triton.swiglu_projection import project_swiglu
+from oops.feedforward.triton import dense_mm, project_swiglu
 from oops.matmul.triton import (
     grouped_mm_forward,
     grouped_mm_paired_weight_gradient,
     grouped_mm_weight_gradient,
 )
 from oops.runtime import (
-    HALF_DTYPES,
     can_collapse_as_view,
     copy_cuda_operand,
     cuda_device_context,
     empty_contiguous,
-    float32_accumulating_matmul,
-    is_compiling,
-    is_external_fake,
+    is_tracing,
+    native_matmul_fp16_accumulation_enabled,
     require_native_matmul_precision_state,
+    require_triton_dot_precision,
+    resolve_neg_preserving_broadcast,
 )
+from oops.runtime.weight_gradient import dense_weight_gradient
 
-from .dispatch import _dense_projection_tile, _grouped_gradient_layout
+from .dispatch import _select_dense_tile
 from .grouped import _grouped_activation
-from .kernel import _silu_product
 
 _WORKSPACE_BYTES = 256 * 1024 * 1024
+ActivationConsumer = Callable[[int, Tensor, Tensor, str, int], None]
 
 
 def _prepare_input(input: Tensor, dtype: torch.dtype) -> Tensor:
     if input.dtype != dtype and input.ndim > 2:
-        tracing = is_compiling() or is_external_fake(input)
+        tracing = is_tracing(input)
         contiguous = is_contiguous(input, false_if_dde=True) if tracing else input.is_contiguous()
         if not contiguous and not can_collapse_as_view(input, 0, input.ndim - 1):
             input = (
                 copy_cuda_operand(input, dtype)
                 if tracing
-                else input.to(dtype=dtype, memory_format=torch.contiguous_format)
+                else resolve_neg_preserving_broadcast(input).to(dtype=dtype, memory_format=torch.contiguous_format)
             )
     return input.reshape(prod(input.shape[:-1]), input.shape[-1]).to(dtype)
 
@@ -71,85 +71,15 @@ def _chunk_rows(
     hidden: int,
     dtype: torch.dtype,
     needs: tuple[bool, bool, bool, bool] | None = None,
-    *,
-    grouped: bool = False,
 ) -> int:
-    if grouped:
-        columns = hidden if needs is None else (3 * int(any(needs[:3])) + int(needs[3])) * hidden
-    else:
-        columns = 3 * hidden if needs is None else (2 + int(any(needs[:3])) + int(needs[3])) * hidden
+    columns = hidden if needs is None else max(1, (3 * int(any(needs[:3])) + int(needs[3])) * hidden)
     return max(1, _WORKSPACE_BYTES // (dtype.itemsize * columns))
 
 
-def _activation(
-    projections: Tensor,
-    grad: Tensor | None = None,
-    *,
-    need_activation: bool = False,
-    need_gate: bool = False,
-    need_up: bool = False,
-    gate_only: bool = False,
-) -> tuple[Tensor | None, Tensor | None]:
-    hidden = projections.shape[-1] if gate_only else projections.shape[-1] // 2
-    count = projections.shape[0] * hidden
-    activation = None
-    if need_activation:
-        if not need_gate:
-            activation = projections[:, :hidden]
-        elif not need_up:
-            activation = projections[:, hidden:]
-        else:
-            # The fresh dActivation is read elementwise before it is overwritten.
-            assert grad is not None
-            activation = grad
-    if count:
-        _silu_product[(_ceil_div(count, 256),)](
-            projections,
-            grad if grad is not None else projections,
-            activation if activation is not None else projections,
-            count,
-            hidden,
-            activation.stride(0) if activation is not None else 0,
-            need_activation,
-            need_gate,
-            need_up,
-            gate_only,
-            256,
-            num_warps=4,
-            enable_fp_fusion=False,
-        )
-    return activation, projections if need_gate or need_up else None
-
-
-def _project(
-    input: Tensor,
-    weight: Tensor,
-    offsets: Tensor | None,
-    precision: str,
-    state: int,
-    out: Tensor | None = None,
-) -> Tensor:
-    if offsets is None:
-        return torch.mm(input, weight.transpose(0, 1), out=out)
-    return grouped_mm_forward(input, weight, offsets, precision, state, out=out)
-
-
-def _weight_gradient(
-    grad: Tensor,
-    input: Tensor,
-    offsets: Tensor | None,
-    precision: str,
-    state: int,
-    accumulator: Tensor | None,
-    *,
-    output_dtype: torch.dtype = torch.float32,
-) -> Tensor:
-    if offsets is None:
-        gradient = float32_accumulating_matmul(grad.transpose(0, 1), input)
-        if accumulator is None:
-            return gradient
-        return accumulator.add_(gradient)
-    return grouped_mm_weight_gradient(grad, input, offsets, precision, state, accumulator, output_dtype=output_dtype)
+def _require_precision(operator: str, dtype: torch.dtype, precision: str, state: int) -> bool:
+    require_native_matmul_precision_state(operator, state)
+    require_triton_dot_precision(operator, dtype, None, precision)
+    return dtype is torch.float16 and native_matmul_fp16_accumulation_enabled(state)
 
 
 def _forward_impl(
@@ -161,70 +91,74 @@ def _forward_impl(
     precision: str,
     state: int,
     deferred_dtype: torch.dtype | None,
-    *,
-    project: Callable[..., Tensor] = _project,
 ) -> Tensor:
+    operator = "grouped_swiglu" if row_offsets is not None else "swiglu"
+    dtype = deferred_dtype or input.dtype
     with cuda_device_context(input.device), torch.autocast("cuda", enabled=False):
-        require_native_matmul_precision_state("swiglu", state)
+        fp16_accum = _require_precision(operator, dtype, precision, state)
         if not input.numel():
-            return empty_contiguous(input.shape, device=input.device, dtype=deferred_dtype or input.dtype)
+            return empty_contiguous(input.shape, device=input.device, dtype=dtype)
         if not gate_weight.numel():
-            return torch.zeros(input.shape, device=input.device, dtype=deferred_dtype or input.dtype)
+            return torch.zeros(input.shape, device=input.device, dtype=dtype)
         input_shape = input.shape
         if deferred_dtype is not None or input.ndim != 2:
-            input = _prepare_input(input, deferred_dtype or input.dtype)
+            input = _prepare_input(input, dtype)
         if deferred_dtype is not None:
             gate_weight, up_weight, down_weight = (
                 value.to(deferred_dtype) for value in (gate_weight, up_weight, down_weight)
             )
-        if row_offsets is not None:
-            row_offsets = row_offsets.contiguous()
+        rows, channels = input.shape
         hidden = gate_weight.shape[-2]
-        tile = _dense_projection_tile(input, hidden) if row_offsets is None else None
-        chunk_rows = _chunk_rows(hidden, input.dtype, grouped=row_offsets is not None)
-        whole_input = input.shape[0] <= chunk_rows
-        if row_offsets is None:
-            down_weight = down_weight.resolve_neg()
-        projection_weight = torch.cat((gate_weight, up_weight), dim=-2) if row_offsets is None else None
+        chunk_rows = _chunk_rows(hidden, input.dtype)
+        whole_input = rows <= chunk_rows
         output = torch.empty_like(input, memory_format=torch.contiguous_format)
-        for start in range(0, input.shape[0], chunk_rows):
+        for start in range(0, rows, chunk_rows):
             chunk = input if whole_input else input[start : start + chunk_rows]
-            offsets = (
-                row_offsets if row_offsets is None or whole_input else (row_offsets - start).clamp(0, chunk.shape[0])
-            )
-            if offsets is None:
-                assert projection_weight is not None
-                if tile is None:
-                    projections = project(chunk, projection_weight, offsets, precision, state)
-                    activation, _ = _activation(projections, need_activation=True)
-                    del projections
-                else:
-                    bm, bn, bk, warps, stages = tile
-                    _, activation = project_swiglu(
-                        chunk,
-                        projection_weight,
-                        None,
-                        hidden,
-                        True,
-                        block_m=bm,
-                        block_n=bn,
-                        block_k=bk,
-                        num_warps=warps,
-                        num_stages=stages,
-                    )
+            destination = output if whole_input else output[start : start + chunk.shape[0]]
+            if row_offsets is None:
+                gate_up_cfg = _select_dense_tile(
+                    chunk.shape[0],
+                    hidden,
+                    channels,
+                    chunk.dtype,
+                    "gate_up_forward",
+                    chunk.device,
+                    input_precision=precision,
+                )
+                _, activation = project_swiglu(
+                    chunk,
+                    gate_weight,
+                    up_weight,
+                    None,
+                    hidden,
+                    True,
+                    config=gate_up_cfg,
+                    input_precision=precision,
+                    fp16_accum=fp16_accum,
+                )
+                assert activation is not None
+                down_cfg = _select_dense_tile(chunk.shape[0], channels, hidden, chunk.dtype, "gemm", chunk.device)
+                dense_mm(
+                    activation,
+                    down_weight.transpose(0, 1),
+                    config=down_cfg,
+                    input_precision=precision,
+                    fp16_accum=fp16_accum,
+                    out=destination,
+                )
             else:
+                offsets = row_offsets if whole_input else (row_offsets - start).clamp(0, chunk.shape[0])
                 activation, _ = _grouped_activation(
                     chunk, gate_weight, up_weight, offsets, precision, need_activation=True
                 )
-            destination = output if whole_input else output[start : start + chunk.shape[0]]
-            project(activation, down_weight, offsets, precision, state, destination)
-            del destination
-            del activation
+                assert activation is not None
+                grouped_mm_forward(activation, down_weight, offsets, precision, state, out=destination)
+            del destination, activation
         return output.reshape(input_shape)
 
 
 def _backward_impl(
-    grad: Tensor,
+    upstream: Tensor,
     input: Tensor,
     gate_weight: Tensor,
     up_weight: Tensor,
@@ -235,78 +169,173 @@ def _backward_impl(
     deferred_dtype: torch.dtype | None,
     needs: tuple[bool, bool, bool, bool],
     *,
-    project: Callable[..., Tensor] = _project,
-    weight_gradient: Callable[..., Tensor] = _weight_gradient,
+    activation_consumer: ActivationConsumer | None = None,
+    weight_adjoint_dtype: torch.dtype | None = None,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
     need_input, need_gate_weight, need_up_weight, need_down_weight = needs
     need_gate = need_input or need_gate_weight
     need_up = need_input or need_up_weight
-    gate_only = need_up and not (need_gate or need_down_weight)
+    need_act = need_down_weight or activation_consumer is not None
+    gate_only = need_up and not (need_gate or need_act)
     hidden = gate_weight.shape[-2]
+    operator = "grouped_swiglu" if row_offsets is not None else "swiglu"
+    dtype = deferred_dtype or input.dtype
     with cuda_device_context(input.device), torch.autocast("cuda", enabled=False):
-        require_native_matmul_precision_state("swiglu", state)
+        fp16_accum = _require_precision(operator, dtype, precision, state)
         if not input.numel() or not gate_weight.numel():
             operands = input, gate_weight, up_weight, down_weight
+            dtypes = (input.dtype, *(weight_adjoint_dtype or value.dtype for value in operands[1:]))
             dx, dg, du, dd = (
-                torch.zeros((1,) * value.ndim, device=value.device, dtype=value.dtype) if needed else None
-                for value, needed in zip(operands, needs, strict=True)
+                torch.zeros((1,) * value.ndim, device=value.device, dtype=target) if needed else None
+                for value, target, needed in zip(operands, dtypes, needs, strict=True)
             )
             return dx, dg, du, dd
+
         original = input, gate_weight, up_weight, down_weight
         if deferred_dtype is not None or input.ndim != 2:
-            input = _prepare_input(input, deferred_dtype or input.dtype)
+            input = _prepare_input(input, dtype)
         if deferred_dtype is not None:
             gate_weight = gate_weight.to(deferred_dtype)
             if not gate_only:
                 up_weight = up_weight.to(deferred_dtype)
             if need_gate or need_up:
                 down_weight = down_weight.to(deferred_dtype)
-        if row_offsets is not None:
-            row_offsets = row_offsets.contiguous()
-        grad = grad.resolve_neg()
         if original[0].ndim != 2:
-            grad = grad.reshape(input.shape)
-        chunk_rows = _chunk_rows(hidden, input.dtype, needs, grouped=row_offsets is not None)
-        whole_input = input.shape[0] <= chunk_rows
-        weight_gradient_dtype = input.dtype if whole_input and row_offsets is not None else torch.float32
-        paired_input = pair_weights = False
-        if row_offsets is not None and (need_input or (need_gate_weight and need_up_weight)):
-            separate_input, prefer_paired_input, separate_weights = _grouped_gradient_layout(input.device)
-            direct_input = (
-                need_input
-                and separate_input
-                and input.dtype in HALF_DTYPES
-                and all(weight.is_contiguous() and not weight.is_neg() for weight in (gate_weight, up_weight))
-            )
-            paired_input = direct_input or (need_input and prefer_paired_input)
-            pair_weights = separate_weights and need_gate_weight and need_up_weight
-        projection_weight = None
-        if row_offsets is None or (need_input and not paired_input):
-            projection_weight = gate_weight if gate_only else torch.cat((gate_weight, up_weight), dim=-2)
-        grad_input = None
-        grad_projection_weight = None
+            upstream = resolve_neg_preserving_broadcast(upstream).reshape(input.shape)
+
+        rows, channels = input.shape
+        chunk_rows = _chunk_rows(hidden, input.dtype, needs)
+        if activation_consumer is not None:
+            live_columns = hidden + channels
+            chunk_rows = min(chunk_rows, max(1, _WORKSPACE_BYTES // (live_columns * input.element_size())))
+        whole_input = rows <= chunk_rows
+        weight_gradient_dtype = weight_adjoint_dtype or (input.dtype if whole_input else torch.float32)
+        pair_weights = need_gate_weight and need_up_weight
+
+        grad_input: Tensor | None = None
+        grad_single_weight: Tensor | None = None
         grad_pair: tuple[Tensor, Tensor] | None = None
-        grad_down_weight = None
-        for start in range(0, input.shape[0], chunk_rows):
+        grad_down_weight: Tensor | None = None
+
+        for start in range(0, rows, chunk_rows):
             chunk = input if whole_input else input[start : start + chunk_rows]
-            dy = grad if whole_input else grad[start : start + chunk.shape[0]]
-            offsets = (
-                row_offsets if row_offsets is None or whole_input else (row_offsets - start).clamp(0, chunk.shape[0])
-            )
-            da = project(dy, down_weight.transpose(-2, -1), offsets, precision, state) if need_gate or need_up else None
-            if offsets is None:
-                assert projection_weight is not None
-                projections = project(chunk, projection_weight, offsets, precision, state)
-                activation, grad_projection = _activation(
-                    projections,
-                    da,
-                    need_activation=need_down_weight,
-                    need_gate=need_gate,
-                    need_up=need_up,
-                    gate_only=gate_only,
+            upstream_chunk = upstream if whole_input else upstream[start : start + chunk.shape[0]]
+
+            if row_offsets is None:
+                da: Tensor | None = None
+                if need_gate or need_up:
+                    da_cfg = _select_dense_tile(chunk.shape[0], hidden, channels, chunk.dtype, "gemm", chunk.device)
+                    da = dense_mm(
+                        upstream_chunk,
+                        down_weight,
+                        config=da_cfg,
+                        input_precision=precision,
+                        fp16_accum=fp16_accum,
+                    )
+                gate_up_cfg = _select_dense_tile(
+                    chunk.shape[0],
+                    hidden,
+                    channels,
+                    chunk.dtype,
+                    "gate_up_backward",
+                    chunk.device,
+                    input_precision=precision,
                 )
-                del projections
+                grad_projection, activation = project_swiglu(
+                    chunk,
+                    gate_weight,
+                    gate_weight if gate_only else up_weight,
+                    da,
+                    hidden,
+                    need_act,
+                    need_gate,
+                    need_up,
+                    config=gate_up_cfg,
+                    input_precision=precision,
+                    fp16_accum=fp16_accum,
+                    activation_out=da if (need_act and da is not None) else None,
+                )
+                del da
+
+                if need_down_weight:
+                    assert activation is not None
+                    dw_down_cfg = _select_dense_tile(
+                        chunk.shape[0], channels, hidden, chunk.dtype, "weight_gradient", chunk.device
+                    )
+                    grad_down_weight = dense_weight_gradient(
+                        upstream_chunk,
+                        activation,
+                        config=dw_down_cfg,
+                        input_precision=precision,
+                        accumulator=grad_down_weight,
+                        output_dtype=weight_gradient_dtype,
+                    )
+                del activation
+
+                if need_gate_weight or need_up_weight:
+                    assert grad_projection is not None
+                    if pair_weights:
+                        dw_cfg = _select_dense_tile(
+                            chunk.shape[0], 2 * hidden, channels, chunk.dtype, "weight_gradient", chunk.device
+                        )
+                        grad_pair = dense_weight_gradient(
+                            grad_projection,
+                            chunk,
+                            config=dw_cfg,
+                            input_precision=precision,
+                            accumulator=grad_pair,
+                            output_dtype=weight_gradient_dtype,
+                            paired=True,
+                        )
+                    else:
+                        single_values = grad_projection
+                        if need_gate and need_up:
+                            single_values = (
+                                grad_projection[:, :hidden] if need_gate_weight else grad_projection[:, hidden:]
+                            )
+                        dw_cfg = _select_dense_tile(
+                            chunk.shape[0], hidden, channels, chunk.dtype, "weight_gradient", chunk.device
+                        )
+                        grad_single_weight = dense_weight_gradient(
+                            single_values,
+                            chunk,
+                            config=dw_cfg,
+                            input_precision=precision,
+                            accumulator=grad_single_weight,
+                            output_dtype=weight_gradient_dtype,
+                        )
+
+                if need_input:
+                    assert grad_projection is not None
+                    if grad_input is None:
+                        grad_input = torch.empty_like(input, memory_format=torch.contiguous_format)
+                    destination = grad_input if whole_input else grad_input[start : start + chunk.shape[0]]
+                    dx_cfg = _select_dense_tile(
+                        chunk.shape[0],
+                        channels,
+                        hidden if gate_only else 2 * hidden,
+                        chunk.dtype,
+                        "gemm",
+                        chunk.device,
+                    )
+                    dense_mm(
+                        grad_projection,
+                        gate_weight,
+                        config=dx_cfg,
+                        input_precision=precision,
+                        fp16_accum=fp16_accum,
+                        out=destination,
+                        right_tail=None if gate_only else up_weight,
+                    )
+                    del destination
+                del grad_projection
             else:
+                offsets = row_offsets if whole_input else (row_offsets - start).clamp(0, chunk.shape[0])
+                da = (
+                    grouped_mm_forward(upstream_chunk, down_weight.transpose(-2, -1), offsets, precision, state)
+                    if (need_gate or need_up)
+                    else None
+                )
                 activation, grad_projection = _grouped_activation(
                     chunk,
                     gate_weight,
@@ -314,53 +343,58 @@ def _backward_impl(
                     offsets,
                     precision,
                     da,
-                    need_activation=need_down_weight,
+                    need_activation=need_act,
                     need_gate=need_gate,
                     need_up=need_up,
                 )
-            del da
-            if need_down_weight:
-                grad_down_weight = weight_gradient(
-                    dy, activation, offsets, precision, state, grad_down_weight, output_dtype=weight_gradient_dtype
-                )
-            del activation
-            if need_gate_weight or need_up_weight:
-                assert grad_projection is not None
-                weight_grad_values = grad_projection
-                if need_input or (offsets is None and not gate_only):
-                    if not need_up_weight:
-                        weight_grad_values = grad_projection[:, :hidden]
-                    elif not need_gate_weight:
-                        weight_grad_values = grad_projection[:, hidden:]
-                if pair_weights:
-                    assert offsets is not None
-                    grad_pair = grouped_mm_paired_weight_gradient(
-                        weight_grad_values,
-                        chunk,
+                del da
+                if need_down_weight:
+                    assert activation is not None
+                    grad_down_weight = grouped_mm_weight_gradient(
+                        upstream_chunk,
+                        activation,
                         offsets,
                         precision,
                         state,
-                        grad_pair,
+                        grad_down_weight,
                         output_dtype=weight_gradient_dtype,
                     )
-                else:
-                    grad_projection_weight = weight_gradient(
-                        weight_grad_values,
-                        chunk,
-                        offsets,
-                        precision,
-                        state,
-                        grad_projection_weight,
-                        output_dtype=weight_gradient_dtype,
-                    )
-                del weight_grad_values
-            if need_input:
-                assert grad_projection is not None
-                if grad_input is None:
-                    grad_input = torch.empty_like(input, memory_format=torch.contiguous_format)
-                destination = grad_input if whole_input else grad_input[start : start + chunk.shape[0]]
-                if paired_input:
-                    assert offsets is not None
+                if activation_consumer is not None:
+                    assert activation is not None
+                    activation_consumer(start, activation, offsets, precision, state)
+                del activation
+                if need_gate_weight or need_up_weight:
+                    assert grad_projection is not None
+                    if pair_weights:
+                        grad_pair = grouped_mm_paired_weight_gradient(
+                            grad_projection,
+                            chunk,
+                            offsets,
+                            precision,
+                            state,
+                            grad_pair,
+                            output_dtype=weight_gradient_dtype,
+                        )
+                    else:
+                        single_values = grad_projection
+                        if need_gate and need_up:
+                            single_values = (
+                                grad_projection[:, :hidden] if need_gate_weight else grad_projection[:, hidden:]
+                            )
+                        grad_single_weight = grouped_mm_weight_gradient(
+                            single_values,
+                            chunk,
+                            offsets,
+                            precision,
+                            state,
+                            grad_single_weight,
+                            output_dtype=weight_gradient_dtype,
+                        )
+                if need_input:
+                    assert grad_projection is not None
+                    if grad_input is None:
+                        grad_input = torch.empty_like(input, memory_format=torch.contiguous_format)
+                    destination = grad_input if whole_input else grad_input[start : start + chunk.shape[0]]
                     grouped_mm_forward(
                         grad_projection,
                         gate_weight.transpose(-2, -1),
@@ -368,40 +402,36 @@ def _backward_impl(
                         precision,
                         state,
                         destination,
-                        weight_tail=up_weight.transpose(-2, -1),
+                        weight_tail=None if gate_only else up_weight.transpose(-2, -1),
                     )
-                else:
-                    assert projection_weight is not None
-                    project(
-                        grad_projection, projection_weight.transpose(-2, -1), offsets, precision, state, destination
-                    )
-                del destination
-            del grad_projection
-        del projection_weight
+                    del destination
+                del grad_projection
+
         if need_input and grad_input is None:
             grad_input = input.new_empty(input.shape)
         grad_gate_weight = None
         grad_up_weight = None
+        gate_dtype = weight_adjoint_dtype or gate_weight.dtype
+        up_dtype = weight_adjoint_dtype or deferred_dtype or up_weight.dtype
         if grad_pair is not None:
-            grad_gate_weight = grad_pair[0].to(gate_weight.dtype)
-            grad_up_weight = grad_pair[1].to(up_weight.dtype)
+            grad_gate_weight = grad_pair[0].to(gate_dtype)
+            grad_up_weight = grad_pair[1].to(up_dtype)
         else:
             if need_gate_weight:
                 grad_gate_weight = (
-                    torch.zeros_like(gate_weight)
-                    if grad_projection_weight is None
-                    else grad_projection_weight[..., :hidden, :].to(gate_weight.dtype, copy=need_up_weight)
+                    torch.zeros_like(gate_weight, dtype=gate_dtype)
+                    if grad_single_weight is None
+                    else grad_single_weight.to(gate_dtype)
                 )
             if need_up_weight:
-                up_dtype = deferred_dtype or up_weight.dtype
                 grad_up_weight = (
                     torch.zeros_like(up_weight, dtype=up_dtype)
-                    if grad_projection_weight is None
-                    else grad_projection_weight[..., -hidden:, :].to(up_dtype, copy=need_gate_weight)
+                    if grad_single_weight is None
+                    else grad_single_weight.to(up_dtype)
                 )
-        del grad_projection_weight
+        del grad_single_weight
         if need_down_weight:
-            down_dtype = down_weight.dtype if deferred_dtype is None else deferred_dtype
+            down_dtype = weight_adjoint_dtype or deferred_dtype or down_weight.dtype
             grad_down_weight = (
                 torch.zeros_like(down_weight, dtype=down_dtype)
                 if grad_down_weight is None
@@ -412,8 +442,9 @@ def _backward_impl(
         gradients = grad_input, grad_gate_weight, grad_up_weight, grad_down_weight
         if deferred_dtype is None:
             return gradients
+        dtypes = (original[0].dtype, *(weight_adjoint_dtype or value.dtype for value in original[1:]))
         dx, dg, du, dd = (
-            None if gradient is None else gradient.to(operand.dtype)
-            for gradient, operand in zip(gradients, original, strict=True)
+            None if gradient is None else gradient.to(target)
+            for gradient, target in zip(gradients, dtypes, strict=True)
         )
         return dx, dg, du, dd

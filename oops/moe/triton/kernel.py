@@ -24,143 +24,85 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from oops.core.triton import add_rn, negate_float_bits, paged_program_id
-
-from .route_order import _sorted_route_keys
+from oops.core.triton import paged_program_id
 
 
-@triton.jit
-def _multiply(left, right):
-    return tl.inline_asm_elementwise(
-        "mul.rn.f32 $0, $1, $2;", constraints="=f,f,f", args=[left, right], dtype=tl.float32, is_pure=True, pack=1
-    )
-
-
-@triton.jit
-def _inverse_rows(
-    inverse_ptr,
-    token,
-    valid,
-    stride_token,
-    stride_slot,
-    top_k: tl.constexpr,
-    block_k: tl.constexpr,
-    narrow: tl.constexpr = False,
-):
-    slots = tl.arange(0, block_k)
-    active = valid[:, None] & (slots[None, :] < top_k)
-    compact: tl.constexpr = narrow or inverse_ptr.dtype.element_ty == tl.int32
-    index_type: tl.constexpr = tl.int32 if compact else tl.int64
-    sentinel: tl.constexpr = 0x7FFFFFFF if compact else 0x7FFFFFFFFFFFFFFF
-    rows = tl.load(
-        inverse_ptr + token[:, None] * stride_token + slots[None, :].to(tl.int64) * stride_slot,
-        mask=active,
-        other=0,
-    ).to(index_type)
-    rows = tl.where(active, rows, sentinel)
-    return rows, tl.sort(rows, descending=False, dim=1)
-
-
-@triton.jit(do_not_specialize=["tokens", "scale", "program_start"])
+@triton.jit(do_not_specialize=["tokens", "program_start"])
 def _dispatch_forward(
     input_ptr,
     inverse_ptr,
     output_ptr,
     tokens,
-    channels: tl.constexpr,
-    top_k: tl.constexpr,
-    stride_token: tl.constexpr,
-    stride_channel: tl.constexpr,
-    block_rows: tl.constexpr,
-    block_channels: tl.constexpr,
-    negate_input: tl.constexpr = False,
-    weights_ptr=None,
-    scale=1.0,
-    stride_inverse_token: tl.constexpr = 0,
-    stride_inverse_slot: tl.constexpr = 0,
-    stride_weight_token: tl.constexpr = 0,
-    stride_weight_slot: tl.constexpr = 0,
-    weighted: tl.constexpr = False,
-    unroll_slots: tl.constexpr = 1,
+    CHANNELS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    STRIDE_TOKEN: tl.constexpr,
+    STRIDE_CHANNEL: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_CHANNELS: tl.constexpr,
+    UNROLL_SLOTS: tl.constexpr = 1,
+    HAS_ROUTE_ORDER: tl.constexpr = False,
+    route_order_ptr=None,
     program_start=None,
 ):
-    channel_blocks = tl.cdiv(channels, block_channels)
+    channel_blocks = tl.cdiv(CHANNELS, BLOCK_CHANNELS)
     program = paged_program_id(program_start)
-    row = program // channel_blocks * block_rows + tl.arange(0, block_rows)
-    channel = program % channel_blocks * block_channels + tl.arange(0, block_channels)
-    active = (row[:, None] < tokens) & (channel[None, :] < channels)
-    value = tl.load(input_ptr + row[:, None] * stride_token + channel[None, :] * stride_channel, mask=active, other=0)
-    value = negate_float_bits(value) if negate_input else value
-    if weighted:
-        value = _multiply(value.to(tl.float32), scale)
-    else:
-        value = value.to(output_ptr.dtype.element_ty)
-    inverse_token_stride = stride_inverse_token if weighted else top_k
-    inverse_slot_stride = stride_inverse_slot if weighted else 1
-    for slot in (tl.static_range if top_k <= unroll_slots else range)(top_k):
+    row = program // channel_blocks * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    channel = program % channel_blocks * BLOCK_CHANNELS + tl.arange(0, BLOCK_CHANNELS)
+    active = (row[:, None] < tokens) & (channel[None, :] < CHANNELS)
+    value = tl.load(
+        input_ptr + row[:, None] * STRIDE_TOKEN + channel[None, :] * STRIDE_CHANNEL, mask=active, other=0
+    ).to(output_ptr.dtype.element_ty)
+    for slot in (tl.static_range if TOP_K <= UNROLL_SLOTS else range)(TOP_K):
         slot_offset = tl.cast(slot, tl.int64)
-        destination = tl.load(
-            inverse_ptr + row * inverse_token_stride + slot_offset * inverse_slot_stride, row < tokens, 0
-        )
-        routed = value
-        if weighted:
-            weight = tl.load(
-                weights_ptr + row * stride_weight_token + slot_offset * stride_weight_slot, row < tokens, 0
-            )
-            routed = _multiply(value, weight[:, None])
-        tl.store(output_ptr + destination[:, None] * channels + channel[None, :], routed, mask=active)
+        destination = tl.load(inverse_ptr + row * TOP_K + slot_offset, row < tokens, 0)
+        tl.store(output_ptr + destination[:, None] * CHANNELS + channel[None, :], value, mask=active)
+        if HAS_ROUTE_ORDER:
+            if program % channel_blocks == 0:
+                tl.store(route_order_ptr + destination, row * TOP_K + slot_offset, mask=row < tokens)
 
 
 @triton.jit(do_not_specialize=["tokens", "program_start"])
 def _dispatch_backward(
-    grad_ptr,
+    upstream_ptr,
     inverse_ptr,
     output_ptr,
     tokens,
-    channels: tl.constexpr,
-    top_k: tl.constexpr,
-    stride_grad_row: tl.constexpr,
-    stride_grad_channel: tl.constexpr,
-    stride_inverse_token: tl.constexpr,
-    stride_inverse_slot: tl.constexpr,
-    block_tokens: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_k: tl.constexpr,
-    narrow_rows: tl.constexpr = False,
-    negate_gradient: tl.constexpr = False,
-    ordered_slots=None,
+    CHANNELS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    STRIDE_UPSTREAM_ROW: tl.constexpr,
+    STRIDE_UPSTREAM_CHANNEL: tl.constexpr,
+    STRIDE_INVERSE_TOKEN: tl.constexpr,
+    STRIDE_INVERSE_SLOT: tl.constexpr,
+    BLOCK_TOKENS: tl.constexpr,
+    BLOCK_CHANNELS: tl.constexpr,
+    UNROLL_SLOTS: tl.constexpr = 1,
     program_start=None,
 ):
-    channel_blocks = tl.cdiv(channels, block_channels)
+    channel_blocks = tl.cdiv(CHANNELS, BLOCK_CHANNELS)
     program = paged_program_id(program_start)
-    token = program // channel_blocks * block_tokens + tl.arange(0, block_tokens)
+    token = program // channel_blocks * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)
     tile = program % channel_blocks
     valid = token < tokens
-    channel = tile * block_channels + tl.arange(0, block_channels)
-    if ordered_slots is None:
-        _, ordered = _inverse_rows(
-            inverse_ptr, token, valid, stride_inverse_token, stride_inverse_slot, top_k, block_k, narrow_rows
-        )
-        slots = tl.arange(0, block_k)
-    total = tl.full((block_tokens, block_channels), 0, tl.float32)
-    for rank in (tl.static_range if ordered_slots is None else range)(top_k):
-        if ordered_slots is None:
-            row = tl.sum(tl.where(slots[None, :] == rank, ordered, 0), axis=1)
-            row = tl.where(valid, row, 0)
-        else:
-            slot = tl.load(ordered_slots + token * top_k + rank, valid, 0).to(tl.int64)
-            row = tl.load(inverse_ptr + token * stride_inverse_token + slot * stride_inverse_slot, valid, 0)
-        value = tl.load(
-            grad_ptr + row[:, None].to(tl.int64) * stride_grad_row + channel[None, :] * stride_grad_channel,
-            mask=valid[:, None] & (channel[None, :] < channels),
+    channel = tile * BLOCK_CHANNELS + tl.arange(0, BLOCK_CHANNELS)
+    active = valid[:, None] & (channel[None, :] < CHANNELS)
+    total = tl.zeros((BLOCK_TOKENS, BLOCK_CHANNELS), dtype=tl.float32)
+    for slot in (tl.static_range if TOP_K <= UNROLL_SLOTS else range)(TOP_K):
+        slot_offset = tl.cast(slot, tl.int64)
+        row = tl.load(
+            inverse_ptr + token * STRIDE_INVERSE_TOKEN + slot_offset * STRIDE_INVERSE_SLOT,
+            mask=valid,
             other=0,
-        )
-        value = (negate_float_bits(value) if negate_gradient else value).to(output_ptr.dtype.element_ty)
-        total = add_rn(total, value.to(tl.float32)).to(output_ptr.dtype.element_ty).to(tl.float32)
+        ).to(tl.int64)
+        value = tl.load(
+            upstream_ptr + row[:, None] * STRIDE_UPSTREAM_ROW + channel[None, :] * STRIDE_UPSTREAM_CHANNEL,
+            mask=active,
+            other=0.0,
+        ).to(tl.float32)
+        total += value
     tl.store(
-        output_ptr + token[:, None] * channels + channel[None, :],
-        total,
-        mask=valid[:, None] & (channel[None, :] < channels),
+        output_ptr + token[:, None] * CHANNELS + channel[None, :],
+        total.to(output_ptr.dtype.element_ty),
+        mask=active,
     )
 
 
@@ -173,77 +115,65 @@ def _combine_forward(
     output_ptr,
     tokens,
     scale,
-    channels: tl.constexpr,
-    top_k: tl.constexpr,
-    stride_expert_row: tl.constexpr,
-    stride_expert_channel: tl.constexpr,
-    stride_inverse_token: tl.constexpr,
-    stride_inverse_slot: tl.constexpr,
-    stride_weight_token: tl.constexpr,
-    stride_weight_slot: tl.constexpr,
-    stride_shared_token: tl.constexpr,
-    stride_shared_channel: tl.constexpr,
-    has_shared: tl.constexpr,
-    block_tokens: tl.constexpr,
-    block_channels: tl.constexpr,
-    block_k: tl.constexpr,
-    narrow_order: tl.constexpr = False,
-    negate_expert: tl.constexpr = False,
-    negate_shared: tl.constexpr = False,
-    ordered_slots=None,
+    CHANNELS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    STRIDE_EXPERT_ROW: tl.constexpr,
+    STRIDE_EXPERT_CHANNEL: tl.constexpr,
+    STRIDE_INVERSE_TOKEN: tl.constexpr,
+    STRIDE_INVERSE_SLOT: tl.constexpr,
+    STRIDE_WEIGHT_TOKEN: tl.constexpr,
+    STRIDE_WEIGHT_SLOT: tl.constexpr,
+    STRIDE_SHARED_TOKEN: tl.constexpr,
+    STRIDE_SHARED_CHANNEL: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
+    BLOCK_TOKENS: tl.constexpr,
+    BLOCK_CHANNELS: tl.constexpr,
+    UNROLL_SLOTS: tl.constexpr = 1,
     program_start=None,
 ):
-    channel_blocks = tl.cdiv(channels, block_channels)
+    channel_blocks = tl.cdiv(CHANNELS, BLOCK_CHANNELS)
     program = paged_program_id(program_start)
-    token = program // channel_blocks * block_tokens + tl.arange(0, block_tokens)
+    token = program // channel_blocks * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)
     tile = program % channel_blocks
     valid = token < tokens
-    channel = tile * block_channels + tl.arange(0, block_channels)
-    if ordered_slots is None:
-        ordered = _sorted_route_keys(
-            inverse_ptr, token, valid, 0, top_k, stride_inverse_token, stride_inverse_slot, block_k, narrow_order
-        )
-    if has_shared:
+    channel = tile * BLOCK_CHANNELS + tl.arange(0, BLOCK_CHANNELS)
+    active = valid[:, None] & (channel[None, :] < CHANNELS)
+    if HAS_SHARED:
         total = tl.load(
-            shared_ptr + token[:, None] * stride_shared_token + channel[None, :] * stride_shared_channel,
-            mask=valid[:, None] & (channel[None, :] < channels),
-            other=0,
-        )
-        if negate_shared:
-            total = negate_float_bits(total)
-    else:
-        total = tl.full((block_tokens, block_channels), 0, tl.float32)
-    for rank in (tl.static_range if ordered_slots is None else range)(top_k):
-        if ordered_slots is None:
-            rank_column = tl.full((block_tokens, 1), rank, tl.int32)
-            key = tl.gather(ordered, rank_column, 1).reshape((block_tokens,))
-            row, slot = key // block_k, key % block_k
-        else:
-            slot = tl.load(ordered_slots + token * top_k + rank, valid, 0).to(tl.int64)
-            row = tl.load(inverse_ptr + token * stride_inverse_token + slot * stride_inverse_slot, valid, 0)
-        value = tl.load(
-            expert_ptr + row[:, None].to(tl.int64) * stride_expert_row + channel[None, :] * stride_expert_channel,
-            mask=valid[:, None] & (channel[None, :] < channels),
-            other=0,
+            shared_ptr + token[:, None] * STRIDE_SHARED_TOKEN + channel[None, :] * STRIDE_SHARED_CHANNEL,
+            mask=active,
+            other=0.0,
         ).to(tl.float32)
-        if negate_expert:
-            value = negate_float_bits(value)
-        weight = tl.load(
-            weights_ptr + token * stride_weight_token + slot.to(tl.int64) * stride_weight_slot,
+    else:
+        total = tl.zeros((BLOCK_TOKENS, BLOCK_CHANNELS), dtype=tl.float32)
+    for slot in (tl.static_range if TOP_K <= UNROLL_SLOTS else range)(TOP_K):
+        slot_offset = tl.cast(slot, tl.int64)
+        row = tl.load(
+            inverse_ptr + token * STRIDE_INVERSE_TOKEN + slot_offset * STRIDE_INVERSE_SLOT,
             mask=valid,
             other=0,
-        )
-        total = add_rn(total, _multiply(_multiply(value, weight[:, None]), scale))
+        ).to(tl.int64)
+        value = tl.load(
+            expert_ptr + row[:, None] * STRIDE_EXPERT_ROW + channel[None, :] * STRIDE_EXPERT_CHANNEL,
+            mask=active,
+            other=0.0,
+        ).to(tl.float32)
+        weight = tl.load(
+            weights_ptr + token * STRIDE_WEIGHT_TOKEN + slot_offset * STRIDE_WEIGHT_SLOT,
+            mask=valid,
+            other=0.0,
+        ).to(tl.float32)
+        total += (value * weight[:, None]) * scale
     tl.store(
-        output_ptr + token[:, None] * channels + channel[None, :],
+        output_ptr + token[:, None] * CHANNELS + channel[None, :],
         total,
-        mask=valid[:, None] & (channel[None, :] < channels),
+        mask=active,
     )
 
 
 @triton.jit(do_not_specialize=["scale", "assignments", "program_start"])
 def _combine_backward(
-    grad_ptr,
+    upstream_ptr,
     expert_ptr,
     inverse_ptr,
     weights_ptr,
@@ -251,58 +181,60 @@ def _combine_backward(
     grad_weights_ptr,
     assignments,
     scale,
-    channels: tl.constexpr,
-    top_k: tl.constexpr,
-    stride_grad_token: tl.constexpr,
-    stride_grad_channel: tl.constexpr,
-    stride_expert_row: tl.constexpr,
-    stride_expert_channel: tl.constexpr,
-    stride_inverse_token: tl.constexpr,
-    stride_inverse_slot: tl.constexpr,
-    stride_weight_token: tl.constexpr,
-    stride_weight_slot: tl.constexpr,
-    need_expert: tl.constexpr,
-    need_weights: tl.constexpr,
-    block_assignments: tl.constexpr,
-    block_channels: tl.constexpr,
-    negate_expert: tl.constexpr = False,
-    negate_gradient: tl.constexpr = False,
+    CHANNELS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    STRIDE_UPSTREAM_TOKEN: tl.constexpr,
+    STRIDE_UPSTREAM_CHANNEL: tl.constexpr,
+    STRIDE_EXPERT_ROW: tl.constexpr,
+    STRIDE_EXPERT_CHANNEL: tl.constexpr,
+    STRIDE_INVERSE_TOKEN: tl.constexpr,
+    STRIDE_INVERSE_SLOT: tl.constexpr,
+    STRIDE_WEIGHT_TOKEN: tl.constexpr,
+    STRIDE_WEIGHT_SLOT: tl.constexpr,
+    NEED_EXPERT: tl.constexpr,
+    NEED_WEIGHTS: tl.constexpr,
+    BLOCK_ASSIGNMENTS: tl.constexpr,
+    BLOCK_CHANNELS: tl.constexpr,
+    PACKED_ORDER: tl.constexpr = False,
     program_start=None,
 ):
-    assignment = paged_program_id(program_start) * block_assignments + tl.arange(0, block_assignments)
+    assignment = paged_program_id(program_start) * BLOCK_ASSIGNMENTS + tl.arange(0, BLOCK_ASSIGNMENTS)
     valid = assignment < assignments
-    token, slot = assignment // top_k, assignment % top_k
-    row = tl.load(inverse_ptr + token * stride_inverse_token + slot * stride_inverse_slot, mask=valid, other=0)
-    if need_expert:
-        weight = tl.load(weights_ptr + token * stride_weight_token + slot * stride_weight_slot, mask=valid, other=0)
-    reduced = tl.full((block_assignments,), 0, tl.float32)
-    max_channel: tl.constexpr = tl.cdiv(channels, block_channels) * block_channels - 1
+    if PACKED_ORDER:
+        row = assignment
+        assignment = tl.load(inverse_ptr + row, mask=valid, other=0).to(tl.int64)
+    token, slot = assignment // TOP_K, assignment % TOP_K
+    if not PACKED_ORDER:
+        row = tl.load(inverse_ptr + token * STRIDE_INVERSE_TOKEN + slot * STRIDE_INVERSE_SLOT, mask=valid, other=0)
+    if NEED_EXPERT:
+        weight = tl.load(weights_ptr + token * STRIDE_WEIGHT_TOKEN + slot * STRIDE_WEIGHT_SLOT, mask=valid, other=0)
+    reduced = tl.zeros((BLOCK_ASSIGNMENTS,), dtype=tl.float32)
+    max_channel: tl.constexpr = tl.cdiv(CHANNELS, BLOCK_CHANNELS) * BLOCK_CHANNELS - 1
     channel_type: tl.constexpr = (
-        tl.int64 if max_channel * max(1, stride_grad_channel, stride_expert_channel) >= 1 << 31 else tl.int32
+        tl.int64 if max_channel * max(1, STRIDE_UPSTREAM_CHANNEL, STRIDE_EXPERT_CHANNEL) >= 1 << 31 else tl.int32
     )
-    for tile in range(tl.cdiv(channels, block_channels)):
-        channel = tl.cast(tile, channel_type) * block_channels + tl.arange(0, block_channels)
+    for tile in range(tl.cdiv(CHANNELS, BLOCK_CHANNELS)):
+        channel = tl.cast(tile, channel_type) * BLOCK_CHANNELS + tl.arange(0, BLOCK_CHANNELS)
         upstream = tl.load(
-            grad_ptr + token[:, None] * stride_grad_token + channel[None, :] * stride_grad_channel,
-            mask=valid[:, None] & (channel[None, :] < channels),
-            other=0,
+            upstream_ptr + token[:, None] * STRIDE_UPSTREAM_TOKEN + channel[None, :] * STRIDE_UPSTREAM_CHANNEL,
+            mask=valid[:, None] & (channel[None, :] < CHANNELS),
+            other=0.0,
+            eviction_policy="evict_last",
         ).to(tl.float32)
-        scaled = _multiply(negate_float_bits(upstream) if negate_gradient else upstream, scale)
-        if need_expert:
+        scaled = upstream * scale
+        if NEED_EXPERT:
             tl.store(
-                grad_expert_ptr + row[:, None] * channels + channel[None, :],
-                _multiply(scaled, weight[:, None]),
-                mask=valid[:, None] & (channel[None, :] < channels),
+                grad_expert_ptr + row[:, None] * CHANNELS + channel[None, :],
+                scaled * weight[:, None],
+                mask=valid[:, None] & (channel[None, :] < CHANNELS),
             )
-        if need_weights:
+        if NEED_WEIGHTS:
             value = tl.load(
-                expert_ptr + row[:, None] * stride_expert_row + channel[None, :] * stride_expert_channel,
-                mask=valid[:, None] & (channel[None, :] < channels),
-                other=0,
+                expert_ptr + row[:, None] * STRIDE_EXPERT_ROW + channel[None, :] * STRIDE_EXPERT_CHANNEL,
+                mask=valid[:, None] & (channel[None, :] < CHANNELS),
+                other=0.0,
             ).to(tl.float32)
-            if negate_expert:
-                value = negate_float_bits(value)
-            products = tl.where(channel[None, :] < channels, _multiply(scaled, value), 0.0)
-            reduced = add_rn(reduced, tl.sum(products, axis=1))
-    if need_weights:
+            products = tl.where(channel[None, :] < CHANNELS, scaled * value, 0.0)
+            reduced += tl.sum(products, axis=1)
+    if NEED_WEIGHTS:
         tl.store(grad_weights_ptr + assignment, reduced, mask=valid)

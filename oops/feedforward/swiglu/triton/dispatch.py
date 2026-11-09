@@ -28,16 +28,11 @@ from torch import Tensor
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from oops.core import TargetSelector
-from oops.core._math import _ceil_div
-from oops.runtime import (
-    FLOAT32_DOT_IEEE,
-    HALF_DTYPES,
-    cuda_device_caps,
-    native_matmul_fp16_accumulation_enabled,
-)
+from oops.feedforward.triton import DenseFFNConfig, DenseFFNPhase, DenseFFNProblem
+from oops.runtime import FLOAT32_DOT_IEEE, HALF_DTYPES, cuda_device_caps
 
-_AMPERE = TargetSelector(backend="cuda", architectures=("sm80",))
-_ADA = TargetSelector(backend="cuda", architectures=("sm89",))
+from .profiles import SCHEDULE
+
 _HOPPER = TargetSelector(backend="cuda", architectures=("sm90",))
 
 
@@ -54,48 +49,19 @@ class GateUpTile:
 type GateUpDescriptors = tuple[TensorDescriptor, TensorDescriptor, TensorDescriptor | None, bool, bool]
 
 
-def _dense_projection_tile(
-    input: Tensor,
-    hidden: int,
-    state: int | None = None,
+def _select_dense_tile(
+    rows: int,
+    outputs: int,
+    inputs: int,
+    dtype: torch.dtype,
+    phase: DenseFFNPhase,
+    device: torch.device,
     *,
-    backward: bool = False,
-) -> tuple[int, int, int, int, int] | None:
-    if input.dtype not in HALF_DTYPES:
-        return None
-    if input.dtype is torch.float16 and state is not None and native_matmul_fp16_accumulation_enabled(state):
-        return None
-    target = cuda_device_caps(input.device)
-    if target.backend != "cuda" or "bf16_tensor_core" not in target.features:
-        return None
-    rows, channels = input.shape
-    sms = target.resources.multiprocessor_count or 1
-    smem_limit = target.resources.shared_memory_per_block or 0
-    if smem_limit < 140 * 1024:
-        if backward:
-            return 64, 32, 32, 4, 2
-        if _ceil_div(rows, 64) * _ceil_div(hidden, 32) < sms:
-            return 64, 32, 64, 4, 2
-        return 64, 64, 32, 4, 2
-    if backward:
-        return 128, 32, 32, 4, 3
-    if _ceil_div(rows, 64) * _ceil_div(hidden, 32) < sms:
-        return 64, 32, 64, 4, 2
-    if _HOPPER.matches(target) and _ceil_div(rows, 128) * _ceil_div(hidden, 64) >= sms:
-        return 128, 64, 64, 8, 3
-    if channels * input.element_size() % 16:
-        # Wider output tiles improve unaligned-weight loads when the grid can still fill the device.
-        if _ceil_div(rows, 128) * _ceil_div(hidden, 128) >= 2 * sms:
-            return 128, 128, 32, 8, 2
-        return 128, 64, 32, 4, 3
-    return 128, 32, 32, 4, 3
-
-
-def _grouped_gradient_layout(device: torch.device) -> tuple[bool, bool, bool]:
-    target = cuda_device_caps(device)
-    ada = _ADA.matches(target)
-    # Hopper can use one tensor descriptor for the concatenated input projection.
-    return not _HOPPER.matches(target), ada, ada or _AMPERE.matches(target)
+    input_precision: str = "ieee",
+) -> DenseFFNConfig:
+    aligned = (inputs * dtype.itemsize) % 16 == 0 and (outputs * dtype.itemsize) % 16 == 0
+    problem = DenseFFNProblem(rows, outputs, inputs, dtype, phase, aligned=aligned, input_precision=input_precision)
+    return SCHEDULE.select(problem, cuda_device_caps(device))
 
 
 def _prepare_gate_up_launch(

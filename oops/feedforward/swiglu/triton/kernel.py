@@ -29,37 +29,6 @@ from oops.feedforward.triton.swiglu_projection import swiglu_terms
 from oops.matmul.triton import grouped_row_tile
 
 
-@triton.jit(do_not_specialize=["count"])
-def _silu_product(
-    projections,
-    grad,
-    activation,
-    count,
-    HIDDEN: tl.constexpr,
-    ACTIVATION_ROW_STRIDE: tl.constexpr,
-    NEED_ACTIVATION: tl.constexpr,
-    NEED_GATE: tl.constexpr,
-    NEED_UP: tl.constexpr,
-    GATE_ONLY: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    valid = index < count
-    row, column = index // HIDDEN, index % HIDDEN
-    offset = index if GATE_ONLY else row * (2 * HIDDEN) + column
-    g = tl.load(projections + offset, valid, other=0).to(tl.float32)
-    u = tl.load(projections + offset + HIDDEN, valid, other=0).to(tl.float32) if NEED_ACTIVATION or NEED_GATE else g
-    dy = tl.load(grad + index, valid, other=0).to(tl.float32) if NEED_GATE or NEED_UP else g
-    a, dg, du = swiglu_terms(g, u, dy, NEED_ACTIVATION, NEED_GATE, NEED_UP)
-    if NEED_ACTIVATION:
-        tl.store(activation + row * ACTIVATION_ROW_STRIDE + column, a, valid)
-    if NEED_GATE:
-        tl.store(projections + offset, dg, valid)
-    if NEED_UP:
-        up_offset = offset if GATE_ONLY else offset + HIDDEN
-        tl.store(projections + up_offset, du, valid)
-
-
 @triton.jit
 def _grouped_gate_up(
     input_ptr,
@@ -80,6 +49,7 @@ def _grouped_gate_up(
     up_group_stride,
     up_output_stride,
     up_input_stride,
+    offsets_stride,
     tile_count,
     GRID_STRIDE: tl.constexpr,
     CHANNELS: tl.constexpr,
@@ -109,7 +79,7 @@ def _grouped_gate_up(
         program = first + tl.cast(step, tile_dtype) * stride
         column_tiles: tl.constexpr = triton.cdiv(HIDDEN, OUTPUT_BLOCK)
         row_tile, output_tile = program // column_tiles, program % column_tiles
-        group, row_start, last = grouped_row_tile(offsets_ptr, row_tile, GROUPS, GROUP_BLOCK, ROW_BLOCK)
+        group, row_start, last = grouped_row_tile(offsets_ptr, row_tile, GROUPS, GROUP_BLOCK, ROW_BLOCK, offsets_stride)
         if row_start < last:
             column_start = output_tile.to(tl.int64) * OUTPUT_BLOCK
             rows = row_start + tl.arange(0, ROW_BLOCK)
@@ -206,11 +176,13 @@ def _grouped_gate_up(
             output_columns = column_start + tl.arange(0, OUTPUT_BLOCK)
             active = (rows[:, None] < last) & (output_columns[None, :] < HIDDEN)
             offset = rows[:, None] * HIDDEN + output_columns[None, :]
-            dy = tl.load(upstream_ptr + offset, active, 0).to(tl.float32) if NEED_GATE or NEED_UP else gate
-            a, dg, du = swiglu_terms(gate, up, dy, NEED_ACTIVATION, NEED_GATE, NEED_UP)
+            upstream_val = tl.load(upstream_ptr + offset, active, 0).to(tl.float32) if NEED_GATE or NEED_UP else gate
+            a, dg, du = swiglu_terms(gate, up, upstream_val, NEED_ACTIVATION, NEED_GATE, NEED_UP)
             if NEED_ACTIVATION:
-                destination = upstream_ptr if activation_ptr is None else activation_ptr
-                tl.store(destination + offset, a, active)
+                if activation_ptr is None:
+                    tl.store(upstream_ptr + offset, a, active)
+                else:
+                    tl.store(activation_ptr + offset, a, active)
             if NEED_GATE or NEED_UP:
                 GRADIENT_COLUMNS: tl.constexpr = 2 * HIDDEN if NEED_GATE and NEED_UP else HIDDEN
                 gradient_offset = rows[:, None] * GRADIENT_COLUMNS + output_columns[None, :]

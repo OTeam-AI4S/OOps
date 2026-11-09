@@ -26,12 +26,88 @@ from ctypes import c_float
 import torch
 from torch import Tensor
 
-from oops.runtime import INT32_MAX, cuda_device_context, resolve_neg_preserving_broadcast
+from oops.core._math import _ceil_div
+from oops.runtime import cuda_device_context, resolve_neg_preserving_broadcast
 from oops.runtime.cuda import launch_program_tiles
 
 from . import kernel
-from .route_order import _ordered_route_slots, _routing_metadata
-from .schedule import _routing_launch
+from .profiles import routing_launch
+from .route_order import _routing_metadata
+
+
+def _pack_dispatched_rows(
+    input: Tensor, inverse: Tensor, dtype: torch.dtype, *, route_order: Tensor | None = None
+) -> Tensor:
+    r"""Pack input in the current device context using a stable dispatch inverse."""
+    tokens, channels = input.shape
+    top_k = inverse.shape[1]
+    packed = torch.empty((tokens * top_k, channels), device=input.device, dtype=dtype)
+    if packed.numel():
+        input = resolve_neg_preserving_broadcast(input)
+        inverse = resolve_neg_preserving_broadcast(inverse)
+        plan = routing_launch(tokens, channels, top_k, input.device, dtype=dtype)
+        launch_program_tiles(
+            kernel._dispatch_forward,
+            plan.token_programs,
+            input,
+            inverse,
+            packed,
+            tokens,
+            channels,
+            top_k,
+            *input.stride(),
+            plan.block_rows,
+            plan.block_channels,
+            UNROLL_SLOTS=plan.block_routes,
+            HAS_ROUTE_ORDER=route_order is not None,
+            route_order_ptr=route_order,
+            num_warps=plan.num_warps,
+        )
+    return packed
+
+
+def _write_combine_gradients(
+    upstream: Tensor,
+    expert_outputs: Tensor | None,
+    inverse: Tensor,
+    weights: Tensor | None,
+    grad_expert: Tensor | None,
+    grad_weights: Tensor | None,
+    scale: float,
+    *,
+    order: Tensor | None = None,
+) -> None:
+    tokens, top_k = inverse.shape
+    channels = upstream.shape[1]
+    upstream = resolve_neg_preserving_broadcast(upstream)
+    expert_outputs = resolve_neg_preserving_broadcast(expert_outputs) if expert_outputs is not None else None
+    routed_rows = resolve_neg_preserving_broadcast(inverse) if order is None else order
+    weights = resolve_neg_preserving_broadcast(weights) if weights is not None else None
+    plan = routing_launch(tokens, channels, top_k, upstream.device, dtype=upstream.dtype)
+    launch_program_tiles(
+        kernel._combine_backward,
+        _ceil_div(routed_rows.numel(), plan.block_rows),
+        upstream,
+        expert_outputs,
+        routed_rows,
+        weights,
+        grad_expert,
+        grad_weights,
+        routed_rows.numel(),
+        _routing_scale(scale),
+        channels,
+        top_k,
+        *upstream.stride(),
+        *(expert_outputs.stride() if expert_outputs is not None else (0, 0)),
+        *(routed_rows.stride() if order is None else (0, 0)),
+        *(weights.stride() if weights is not None else (0, 0)),
+        grad_expert is not None,
+        grad_weights is not None,
+        plan.block_rows,
+        plan.block_channels,
+        PACKED_ORDER=order is not None,
+        num_warps=plan.num_warps,
+    )
 
 
 def _routing_scale(scale: float) -> float:
@@ -43,37 +119,12 @@ def _run_dispatch(
 ) -> tuple[Tensor, Tensor, Tensor]:
     with cuda_device_context(input.device):
         _, row_offsets, inverse = _routing_metadata(expert_indices, num_experts)
+        assert row_offsets is not None
         return _pack_dispatched_rows(input, inverse, dtype), row_offsets, inverse
 
 
-def _pack_dispatched_rows(input: Tensor, inverse: Tensor, dtype: torch.dtype) -> Tensor:
-    """Pack input in the current device context using a stable dispatch inverse."""
-    tokens, channels = input.shape
-    top_k = inverse.shape[1]
-    packed = torch.empty((tokens * top_k, channels), device=input.device, dtype=dtype)
-    if packed.numel():
-        plan = _routing_launch(tokens, channels, top_k)
-        launch_program_tiles(
-            kernel._dispatch_forward,
-            plan.token_programs,
-            input,
-            inverse,
-            packed,
-            tokens,
-            channels,
-            top_k,
-            *input.stride(),
-            plan.block_tokens,
-            plan.block_channels,
-            negate_input=input.is_neg(),
-            unroll_slots=plan.block_routes,
-            num_warps=plan.num_warps,
-        )
-    return packed
-
-
 def _run_dispatch_backward(
-    grad_packed: Tensor,
+    upstream: Tensor,
     inverse: Tensor,
     channels: int,
     dtype: torch.dtype,
@@ -81,40 +132,32 @@ def _run_dispatch_backward(
     out: Tensor | None = None,
 ) -> Tensor:
     tokens, top_k = inverse.shape
-    with cuda_device_context(grad_packed.device):
+    with cuda_device_context(upstream.device):
         if out is None and not (tokens and channels and top_k):
-            return grad_packed.new_zeros((1, 1), dtype=dtype)
+            return upstream.new_zeros((1, 1), dtype=dtype)
         if top_k == 0:
             assert out is not None
             return out.zero_()
-        output = torch.empty((tokens, channels), device=grad_packed.device, dtype=dtype) if out is None else out
+        output = torch.empty((tokens, channels), device=upstream.device, dtype=dtype) if out is None else out
         if output.numel():
-            inverse = inverse.resolve_neg()
-            plan = _routing_launch(tokens, channels, top_k)
-            ordered_slots = (
-                _ordered_route_slots(inverse, plan.block_routes, compact_slots=True)
-                if top_k > plan.block_routes
-                else None
-            )
+            upstream = resolve_neg_preserving_broadcast(upstream)
+            inverse = resolve_neg_preserving_broadcast(inverse)
+            plan = routing_launch(tokens, channels, top_k, upstream.device, dtype=dtype)
             launch_program_tiles(
                 kernel._dispatch_backward,
                 plan.token_programs,
-                grad_packed,
+                upstream,
                 inverse,
                 output,
                 tokens,
                 channels,
                 top_k,
-                *grad_packed.stride(),
+                *upstream.stride(),
                 *inverse.stride(),
-                plan.block_tokens,
+                plan.block_rows,
                 plan.block_channels,
-                plan.block_routes,
-                narrow_rows=grad_packed.shape[0] <= INT32_MAX,
-                negate_gradient=grad_packed.is_neg(),
-                ordered_slots=ordered_slots,
+                UNROLL_SLOTS=plan.block_routes,
                 num_warps=plan.num_warps,
-                enable_fp_fusion=False,
             )
         return output
 
@@ -134,9 +177,9 @@ def _run_combine(
     with cuda_device_context(expert_outputs.device):
         if top_k == 0:
             if out is not None:
-                return out.copy_(shared) if shared is not None else out.zero_()
+                return out.copy_(resolve_neg_preserving_broadcast(shared)) if shared is not None else out.zero_()
             return (
-                shared.clone(memory_format=torch.contiguous_format)
+                resolve_neg_preserving_broadcast(shared).clone(memory_format=torch.contiguous_format)
                 if shared is not None
                 else torch.zeros((tokens, channels), device=expert_outputs.device, dtype=torch.float32)
             )
@@ -144,13 +187,11 @@ def _run_combine(
             torch.empty((tokens, channels), device=expert_outputs.device, dtype=torch.float32) if out is None else out
         )
         if output.numel():
-            inverse, weights = inverse.resolve_neg(), resolve_neg_preserving_broadcast(weights)
-            plan = _routing_launch(tokens, channels, top_k)
-            ordered_slots = (
-                _ordered_route_slots(inverse, plan.block_routes, compact_slots=True)
-                if top_k > plan.block_routes
-                else None
-            )
+            expert_outputs = resolve_neg_preserving_broadcast(expert_outputs)
+            inverse = resolve_neg_preserving_broadcast(inverse)
+            weights = resolve_neg_preserving_broadcast(weights)
+            shared = resolve_neg_preserving_broadcast(shared) if shared is not None else None
+            plan = routing_launch(tokens, channels, top_k, expert_outputs.device, dtype=expert_outputs.dtype)
             launch_program_tiles(
                 kernel._combine_forward,
                 plan.token_programs,
@@ -168,15 +209,10 @@ def _run_combine(
                 *weights.stride(),
                 *(shared.stride() if shared is not None else (0, 0)),
                 shared is not None,
-                plan.block_tokens,
+                plan.block_rows,
                 plan.block_channels,
-                plan.block_routes,
-                narrow_order=expert_outputs.shape[0] <= INT32_MAX // plan.block_routes,
-                negate_expert=expert_outputs.is_neg(),
-                negate_shared=shared is not None and shared.is_neg(),
-                ordered_slots=ordered_slots,
+                UNROLL_SLOTS=plan.block_routes,
                 num_warps=plan.num_warps,
-                enable_fp_fusion=False,
             )
         return output
 
@@ -204,33 +240,5 @@ def _run_combine_backward(
             torch.empty((tokens, top_k), device=upstream.device, dtype=torch.float32) if need_weights else None
         )
         if tokens and top_k:
-            inverse = inverse.resolve_neg()
-            weights = resolve_neg_preserving_broadcast(weights) if weights is not None else None
-            plan = _routing_launch(tokens, channels, top_k)
-            launch_program_tiles(
-                kernel._combine_backward,
-                plan.assignment_programs,
-                upstream,
-                expert_outputs,
-                inverse,
-                weights,
-                grad_expert,
-                grad_weights,
-                tokens * top_k,
-                _routing_scale(scale),
-                channels,
-                top_k,
-                *upstream.stride(),
-                *(expert_outputs.stride() if expert_outputs is not None else (0, 0)),
-                *inverse.stride(),
-                *(weights.stride() if weights is not None else (0, 0)),
-                need_expert,
-                need_weights,
-                plan.block_assignments,
-                plan.block_channels,
-                negate_expert=expert_outputs is not None and expert_outputs.is_neg(),
-                negate_gradient=upstream.is_neg(),
-                num_warps=plan.num_warps,
-                enable_fp_fusion=False,
-            )
+            _write_combine_gradients(upstream, expert_outputs, inverse, weights, grad_expert, grad_weights, scale)
         return grad_expert, grad_weights

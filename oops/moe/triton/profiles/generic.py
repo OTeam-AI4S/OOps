@@ -19,8 +19,47 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://oops.valtech.ai/about/license-faq/>.
 
-from oops.core import CoreLaunchContext, CoreTileConfig, LaunchProfile
+from __future__ import annotations
 
-MOE_ROUTING_PROFILE: LaunchProfile[CoreLaunchContext, CoreTileConfig] = LaunchProfile(
-    default=CoreTileConfig(name="routing", block_rows=4, block_channels=128, block_reduction=32, num_warps=4),
+from dataclasses import replace
+
+from oops.core import CoreLaunchContext, CoreLaunchRule, CoreTileConfig, LaunchProfile
+
+from ..schedule import FP8SwiGLUConfig, FP8SwiGLUContext, FP8SwiGLURule
+
+NATIVE_ROUTED_SWIGLU_WORKSPACE_BYTES = 1 << 30
+FP8_ROUTED_SWIGLU_WORKSPACE_BYTES = 1 << 30
+FP8_WORKSPACE_ROUTES = 262144
+
+MOE_ROUTING_DEFAULT = CoreTileConfig(
+    name="routing_default", block_rows=4, block_channels=128, block_reduction=32, num_warps=4
+)
+MOE_ROUTING_WIDE = CoreTileConfig(
+    name="routing_wide", block_rows=4, block_channels=256, block_reduction=32, num_warps=8
+)
+
+MOE_ROUTING_PROFILE = LaunchProfile[CoreLaunchContext, CoreTileConfig](
+    MOE_ROUTING_DEFAULT,
+    rules=(CoreLaunchRule(MOE_ROUTING_WIDE, min_rows=64, min_channels=512),),
+)
+
+_FP8_DEFAULT = FP8SwiGLUConfig(
+    amax_rows=32,
+    amax_max_columns=1024,
+    amax_warps=8,
+    pack_rows=32,
+    pack_columns=64,
+    pack_warps=4,
+    down_output_block=128,
+    down_input_block=128,
+)
+
+FP8_SWIGLU_PROFILE = LaunchProfile[FP8SwiGLUContext, FP8SwiGLUConfig](
+    _FP8_DEFAULT,
+    rules=(
+        FP8SwiGLURule(
+            replace(_FP8_DEFAULT, down_output_block=64),
+            max_outputs=64,
+        ),
+    ),
 )
