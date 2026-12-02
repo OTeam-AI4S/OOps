@@ -47,6 +47,9 @@ from .geometry.alignment.affine_gap_alignment import affine_gap_alignment
 from .geometry.knn.masked_knn import masked_knn
 from .geometry.lddt.inter_residue_lddt_counts import inter_residue_lddt_counts
 from .geometry.norm.smoothed_vector_norm import smoothed_vector_norm
+from .geometry.search.gdt_paths import gdt_paths
+from .geometry.search.tm_fit_weights import tm_fit_weights
+from .geometry.search.tm_search import tm_search
 from .losses.cross_entropy.cross_entropy import cross_entropy
 from .losses.smooth_lddt.smooth_lddt_loss import smooth_lddt_loss
 from .mask.pair_mask_from_msa_mask import pair_mask_from_msa_mask
@@ -90,6 +93,7 @@ __all__ = [
     "float32_dot_precision",
     "gate_attention_output",
     "gated_pair_bias_attention",
+    "gdt_paths",
     "get_float32_dot_precision",
     "grouped_mm",
     "grouped_swiglu",
@@ -116,6 +120,8 @@ __all__ = [
     "spherical_harmonics",
     "swiglu",
     "tensor_product",
+    "tm_fit_weights",
+    "tm_search",
     "token_pair_to_atom_window_gather",
     "token_to_atom_broadcast",
     "transition",
