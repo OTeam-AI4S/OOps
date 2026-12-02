@@ -45,6 +45,7 @@ from .feedforward.swiglu.swiglu import swiglu
 from .feedforward.transition.transition import transition
 from .geometry.alignment.affine_gap_alignment import affine_gap_alignment
 from .geometry.knn.masked_knn import masked_knn
+from .geometry.lddt.inter_residue_lddt_counts import inter_residue_lddt_counts
 from .geometry.norm.smoothed_vector_norm import smoothed_vector_norm
 from .losses.cross_entropy.cross_entropy import cross_entropy
 from .losses.smooth_lddt.smooth_lddt_loss import smooth_lddt_loss
@@ -93,6 +94,7 @@ __all__ = [
     "grouped_mm",
     "grouped_swiglu",
     "indexed_sum",
+    "inter_residue_lddt_counts",
     "layer_norm",
     "masked_knn",
     "moe_combine",
