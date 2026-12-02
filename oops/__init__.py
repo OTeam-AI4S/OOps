@@ -43,6 +43,7 @@ from .equivariant.tensor_product.weighted_tensor_product_csr_sum import weighted
 from .feedforward.swiglu.grouped_swiglu import grouped_swiglu
 from .feedforward.swiglu.swiglu import swiglu
 from .feedforward.transition.transition import transition
+from .geometry.alignment.affine_gap_alignment import affine_gap_alignment
 from .geometry.knn.masked_knn import masked_knn
 from .geometry.norm.smoothed_vector_norm import smoothed_vector_norm
 from .losses.cross_entropy.cross_entropy import cross_entropy
@@ -77,6 +78,7 @@ __all__ = [
     "TensorProductInstruction",
     "__version__",
     "adaptive_layer_norm",
+    "affine_gap_alignment",
     "atom_to_token_mean",
     "categorical_msa_projection",
     "clebsch_gordan",
