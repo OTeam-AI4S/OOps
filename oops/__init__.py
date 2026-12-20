@@ -33,6 +33,7 @@ from .attention.pair_bias.gated_pair_bias_attention import gated_pair_bias_atten
 from .attention.pair_bias.pair_bias_attention import pair_bias_attention
 from .attention.triangle.triangle_attention import triangle_attention
 from .equivariant.clebsch_gordan import clebsch_gordan
+from .equivariant.irreps import Irrep, Irreps
 from .equivariant.se3_basis.se3_basis import se3_basis
 from .equivariant.spherical_harmonics.spherical_harmonics import spherical_harmonics
 from .equivariant.tensor_product.equivariant_tensor_product import equivariant_tensor_product
@@ -78,6 +79,8 @@ _warn_internal_users()
 __all__ = [
     "AtomTokenLayout",
     "CSRGraph",
+    "Irrep",
+    "Irreps",
     "OOpsUnsupportedError",
     "TensorProductInstruction",
     "__version__",
