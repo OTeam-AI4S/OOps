@@ -93,3 +93,117 @@ def _check_contraction_dimensions(features: Tensor, basis: Tensor, radial_weight
     require_shape(features.shape[-1] == basis.shape[-3], "features dim_in must match basis dim_in")
     expected_width = features.shape[-2] * basis.shape[-2]
     require_shape(radial_weights.shape[-1] == expected_width, "radial_weights last dimension must equal Cin * F")
+
+
+def _connection(mode: str, u: int, v: int, w: int | None) -> tuple[tuple[int, ...], int, int]:
+    r"""Return the path shape, output channels, and contributions per output channel."""
+    if mode == "uvw":
+        if w is None:
+            raise ValueError("uvw requires weights")
+        return (u, v, w), w, u * v
+    if mode == "uvu":
+        return (u, v), u, v
+    if mode == "uvv":
+        return (u, v), v, u
+    if mode == "uvuv":
+        return (u, v), u * v, 1
+    if mode in ("uuw", "uuu"):
+        require_shape(u == v, f"{mode} requires equal input channel counts")
+        if mode == "uuu":
+            return (u,), u, 1
+        channels = 1 if w is None else w
+        return (u, channels), channels, u
+    raise ValueError(f"unknown connection mode {mode!r}")
+
+
+def _irrep_factor(normalization: str, i: int, j: int, k: int) -> int:
+    if normalization == "component":
+        return k
+    if normalization == "norm":
+        return i * j
+    if normalization == "none":
+        return 1
+    raise ValueError("normalization must be 'component', 'norm', or 'none'")
+
+
+def _coupling_output_channels(
+    connection_mode: str,
+    left_channels: int,
+    right_channels: int,
+    weight_channels: int | None,
+) -> int:
+    if connection_mode in ("uvw", "uuw"):
+        return 1 if weight_channels is None else weight_channels
+    if connection_mode in ("uvu", "uuu"):
+        return left_channels
+    if connection_mode == "uvuv":
+        return left_channels * right_channels
+    return right_channels
+
+
+def _coupling_weight_trailing_ndim(connection_mode: str) -> int:
+    if connection_mode == "uvw":
+        return 3
+    if connection_mode == "uuu":
+        return 1
+    return 2
+
+
+def _pack_coupling_operand(operand: Tensor, trailing_ndim: int, leading: tuple[int, ...], batches: int) -> Tensor:
+    if is_compiling():
+        operand = resolve_neg_for_layout(operand)
+    prefix = operand.shape[:-trailing_ndim]
+    if len(leading) == 1 and len(prefix) == 1 and prefix[0] == batches:
+        return operand
+    if not prefix:
+        return operand.unsqueeze(0).expand(batches, *operand.shape)
+    if all(type(size) is int for size in prefix) and prod(prefix) == 1:
+        single = operand[(0,) * len(prefix)]
+        return single.unsqueeze(0).expand(batches, *single.shape)
+    return operand.expand(*leading, *operand.shape[-trailing_ndim:]).reshape(batches, *operand.shape[-trailing_ndim:])
+
+
+def _restore_coupling_gradient(
+    gradient: Tensor | None,
+    operand: Tensor,
+    trailing_ndim: int,
+    leading: tuple[int, ...],
+) -> Tensor | None:
+    if gradient is None:
+        return None
+    prefix = operand.shape[:-trailing_ndim]
+    if gradient.shape[0] == 1 and (not prefix or (all(type(size) is int for size in prefix) and prod(prefix) == 1)):
+        return gradient.reshape(operand.shape).to(operand.dtype)
+    if tuple(prefix) == tuple(leading):
+        return gradient.reshape(operand.shape).to(operand.dtype)
+    return (
+        gradient.reshape(*leading, *operand.shape[-trailing_ndim:])
+        .sum_to_size(operand.shape)
+        .contiguous()
+        .to(operand.dtype)
+    )
+
+
+def _pack_plan_operand(operand: Tensor, leading: tuple[int, ...], batches: int) -> Tensor:
+    if is_compiling():
+        operand = resolve_neg_for_layout(operand)
+    prefix = operand.shape[:-1]
+    if len(leading) == 1 and len(prefix) == 1 and prefix[0] == batches:
+        return operand
+    if not prefix:
+        return operand.unsqueeze(0).expand(batches, operand.shape[-1])
+    if all(type(size) is int for size in prefix) and prod(prefix) == 1:
+        single = operand[(0,) * len(prefix)]
+        return single.unsqueeze(0).expand(batches, single.shape[-1])
+    return operand.expand(*leading, operand.shape[-1]).reshape(batches, operand.shape[-1])
+
+
+def _restore_plan_gradient(gradient: Tensor | None, operand: Tensor, leading: tuple[int, ...]) -> Tensor | None:
+    if gradient is None:
+        return None
+    prefix = operand.shape[:-1]
+    if gradient.shape[0] == 1 and (not prefix or (all(type(size) is int for size in prefix) and prod(prefix) == 1)):
+        return gradient.reshape(operand.shape).to(operand.dtype)
+    if tuple(prefix) == tuple(leading):
+        return gradient.reshape(operand.shape).to(operand.dtype)
+    return gradient.reshape(*leading, operand.shape[-1]).sum_to_size(operand.shape).contiguous().to(operand.dtype)

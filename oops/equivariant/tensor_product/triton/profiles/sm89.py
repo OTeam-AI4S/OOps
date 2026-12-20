@@ -26,15 +26,42 @@ from dataclasses import replace
 from oops.core import LaunchProfile, TargetProfile, TargetSelector
 
 from ..coupling_schedule import CouplingTensorProductRule
+from ..instruction_schedule import InstructionTensorProductRule
+from ..plan_schedule import TensorProductPlanRule
+from ..schedule import WeightedTensorProductRule
 from .generic import (
     COUPLING_TENSOR_PRODUCT_FALLBACK,
     COUPLING_TENSOR_PRODUCT_SHARED_WIDE_OUTPUT,
     COUPLING_TENSOR_PRODUCT_WIDE_CHANNELS,
+    INSTRUCTION_TENSOR_PRODUCT_COMPACT_BOTH,
+    INSTRUCTION_TENSOR_PRODUCT_COMPACT_OUT,
+    TENSOR_PRODUCT_PLAN_DENSE,
+    TENSOR_PRODUCT_PLAN_FALLBACK,
+    WEIGHTED_TENSOR_PRODUCT_FALLBACK,
+    WEIGHTED_TENSOR_PRODUCT_WARP,
 )
 
 _SM89 = TargetSelector(backend="cuda", architectures=("sm89",))
+_SM89_WEIGHTED_DEFAULT = replace(
+    WEIGHTED_TENSOR_PRODUCT_FALLBACK,
+    fragment_edges=64,
+    forward_num_warps=4,
+    backward_num_warps=4,
+)
 
-DENSE_BLOCK_IN_DIM_TARGETS = (TargetProfile(_SM89, 16),)
+WEIGHTED_TENSOR_PRODUCT_TARGETS = (
+    TargetProfile(
+        _SM89,
+        LaunchProfile(
+            default=_SM89_WEIGHTED_DEFAULT,
+            rules=(
+                WEIGHTED_TENSOR_PRODUCT_WARP,
+                WeightedTensorProductRule(replace(_SM89_WEIGHTED_DEFAULT, block_k=16), max_reduction=16),
+                WeightedTensorProductRule(replace(_SM89_WEIGHTED_DEFAULT, block_k=32), max_reduction=32),
+            ),
+        ),
+    ),
+)
 
 COUPLING_TENSOR_PRODUCT_TARGETS = (
     TargetProfile(
@@ -51,6 +78,54 @@ COUPLING_TENSOR_PRODUCT_TARGETS = (
                 CouplingTensorProductRule(
                     replace(COUPLING_TENSOR_PRODUCT_WIDE_CHANNELS, num_warps=4, persistent_waves=24),
                     min_channels=65,
+                ),
+            ),
+        ),
+    ),
+)
+
+TENSOR_PRODUCT_PLAN_TARGETS = (
+    TargetProfile(
+        _SM89,
+        LaunchProfile(
+            default=replace(TENSOR_PRODUCT_PLAN_FALLBACK, num_warps=4, persistent_waves=24),
+            rules=(
+                TensorProductPlanRule(
+                    replace(TENSOR_PRODUCT_PLAN_DENSE, num_warps=4, persistent_waves=8),
+                    require_dense_mode=True,
+                    require_shared_weights=True,
+                ),
+                TensorProductPlanRule(
+                    replace(TENSOR_PRODUCT_PLAN_DENSE, num_warps=4, persistent_waves=24),
+                    require_dense_mode=True,
+                ),
+                TensorProductPlanRule(
+                    replace(TENSOR_PRODUCT_PLAN_FALLBACK, num_warps=4, persistent_waves=8),
+                    require_shared_weights=True,
+                ),
+            ),
+        ),
+    ),
+)
+
+INSTRUCTION_TENSOR_PRODUCT_TARGETS = (
+    TargetProfile(
+        _SM89,
+        LaunchProfile(
+            default=replace(INSTRUCTION_TENSOR_PRODUCT_COMPACT_OUT, num_warps=4, persistent_waves=24),
+            rules=(
+                InstructionTensorProductRule(
+                    replace(INSTRUCTION_TENSOR_PRODUCT_COMPACT_BOTH, num_warps=4, persistent_waves=8),
+                    max_reduction=16,
+                    require_shared_weights=True,
+                ),
+                InstructionTensorProductRule(
+                    replace(INSTRUCTION_TENSOR_PRODUCT_COMPACT_OUT, num_warps=4, persistent_waves=8),
+                    require_shared_weights=True,
+                ),
+                InstructionTensorProductRule(
+                    replace(INSTRUCTION_TENSOR_PRODUCT_COMPACT_BOTH, num_warps=4, persistent_waves=24),
+                    max_reduction=16,
                 ),
             ),
         ),

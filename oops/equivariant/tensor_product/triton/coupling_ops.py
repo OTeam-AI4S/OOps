@@ -25,30 +25,39 @@ from math import prod
 
 import torch
 from torch import Tensor
+from torch._C import _functorch
 from torch.fx.experimental.symbolic_shapes import guard_or_false
 
 from oops.runtime import (
+    STANDARD_FLOAT_DTYPES,
     broadcast_shapes,
     empty_with_dependencies,
+    forward_mode_active,
+    functorch_transforms_active,
     independent_grad_views,
     is_compiling,
     native_autograd,
     needs_grad,
     plain_tensor_call,
-    require_native_matmul_precision_state,
     resolve_neg_for_layout,
 )
 
-from ..native import (
-    _coupling_coefficients_gradient_native,
+from ..layout import (
     _coupling_output_channels,
-    _coupling_tensor_product_native,
     _coupling_weight_trailing_ndim,
     _pack_coupling_operand,
     _restore_coupling_gradient,
 )
+from ..native import _coupling_tensor_product_native
 from . import coupling_generic
-from .coupling_schedule import MAX_FUSED_COUPLING_DIM
+
+_SUPPORTED_CUDA_DTYPES = (*STANDARD_FLOAT_DTYPES, torch.float64)
+
+
+def _higher_order_grad_active() -> bool:
+    if not functorch_transforms_active():
+        return torch.is_grad_enabled()
+    return sum(item.key() == _functorch.TransformType.Grad for item in _functorch.get_interpreter_stack()) > 1
 
 
 def supports_coupling_tensor_product(
@@ -60,21 +69,7 @@ def supports_coupling_tensor_product(
     if not left.is_cuda:
         return False
     operands = (left, right, coefficients) if weights is None else (left, right, coefficients, weights)
-    if any(operand.layout is not torch.strided for operand in operands):
-        return False
-    left_channels, left_dim = left.shape[-2:]
-    right_channels, right_dim = right.shape[-2:]
-    output_dim = coefficients.shape[-1]
-    return bool(
-        guard_or_false(1 <= left_dim)
-        and guard_or_false(left_dim <= MAX_FUSED_COUPLING_DIM)
-        and guard_or_false(1 <= right_dim)
-        and guard_or_false(right_dim <= MAX_FUSED_COUPLING_DIM)
-        and guard_or_false(1 <= output_dim)
-        and guard_or_false(output_dim <= MAX_FUSED_COUPLING_DIM)
-        and guard_or_false(left_channels >= 1)
-        and guard_or_false(right_channels >= 1)
-    )
+    return all(operand.layout is torch.strided and operand.dtype in _SUPPORTED_CUDA_DTYPES for operand in operands)
 
 
 def triton_coupling_tensor_product(
@@ -93,7 +88,17 @@ def triton_coupling_tensor_product(
     output_dim = coefficients.shape[-1]
     output_shape = (*leading, output_channels, output_dim)
     operands = (left, right, coefficients) if weights is None else (left, right, coefficients, weights)
-    if guard_or_false(output_channels == 0) or any(guard_or_false(size == 0) for size in leading):
+    if (
+        guard_or_false(output_channels == 0)
+        or guard_or_false(output_dim == 0)
+        or guard_or_false(left.shape[-2] == 0)
+        or guard_or_false(left.shape[-1] == 0)
+        or guard_or_false(right.shape[-2] == 0)
+        or guard_or_false(right.shape[-1] == 0)
+        or any(guard_or_false(size == 0) for size in leading)
+    ):
+        if connection_mode in ("uvw", "uuw") and weights is not None:
+            coupling_generic._require_coupling_precision(left.dtype, input_precision, native_matmul_state)
         zero = torch.zeros((), device=left.device, dtype=left.dtype)
         zero = empty_with_dependencies(zero, *operands)
         return zero.pow(len(operands)).expand(output_shape).clone()
@@ -278,7 +283,7 @@ def _coupling_tensor_product_backward(
     if len(leading) != 1:
         packed_upstream = packed_upstream.reshape(batches, *upstream.shape[-2:])
 
-    packed_grad_left, packed_grad_right, packed_grad_weights = coupling_generic._run_backward(
+    packed_grad_left, packed_grad_right, grad_coefficients, packed_grad_weights = coupling_generic._run_backward(
         packed_upstream,
         packed_left,
         packed_right,
@@ -290,20 +295,8 @@ def _coupling_tensor_product_backward(
         native_matmul_state,
         need_left=need_left,
         need_right=need_right,
+        need_coefficients=need_coefficients,
         need_weights=need_weights and has_weights,
-    )
-    grad_coefficients = (
-        _coupling_coefficients_gradient_native(
-            packed_upstream,
-            packed_left,
-            packed_right,
-            packed_weights,
-            connection_mode,
-            scale,
-            *coefficients.shape,
-        )
-        if need_coefficients
-        else None
     )
     grad_left = _restore_coupling_gradient(packed_grad_left, left, 2, leading)
     grad_right = _restore_coupling_gradient(packed_grad_right, right, 2, leading)
@@ -346,43 +339,6 @@ def _coupling_tensor_product_backward_fake(
     )
 
 
-def _coupling_higher_order_vjp(
-    upstream: Tensor,
-    left: Tensor,
-    right: Tensor,
-    coefficients: Tensor,
-    weights: Tensor | None,
-    connection_mode: str,
-    scale: float,
-    needs: tuple[bool, bool, bool, bool],
-) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
-    operands = (left, right, coefficients, weights)
-    if not any(needs):
-        return (None, None, None, None)
-    with native_autograd():
-        leaves = tuple(
-            (value.detach().requires_grad_() if (need and value is not None and not value.requires_grad) else value)
-            for value, need in zip(operands, needs, strict=True)
-        )
-        views = independent_grad_views(leaves, needs)
-        active = tuple(view for view, need in zip(views, needs, strict=True) if need and view is not None)
-        output = _coupling_tensor_product_native(
-            views[0],  # type: ignore[arg-type]
-            views[1],  # type: ignore[arg-type]
-            views[2],  # type: ignore[arg-type]
-            connection_mode=connection_mode,
-            weights=views[3],
-            scale=scale,
-        )
-        gradients = iter(torch.autograd.grad(output, active, upstream, create_graph=True, materialize_grads=True))
-    return (
-        next(gradients) if (needs[0] and operands[0] is not None) else None,
-        next(gradients) if (needs[1] and operands[1] is not None) else None,
-        next(gradients) if (needs[2] and operands[2] is not None) else None,
-        next(gradients) if (needs[3] and operands[3] is not None) else None,
-    )
-
-
 def _coupling_tensor_product_setup_context(ctx, inputs, output) -> None:
     del output
     (
@@ -404,36 +360,85 @@ def _coupling_tensor_product_setup_context(ctx, inputs, output) -> None:
     ctx.native_matmul_state = native_matmul_state
 
 
+@torch.autocast("cuda", enabled=False)
+def _coupling_native_vjp(
+    upstream: Tensor,
+    left: Tensor,
+    right: Tensor,
+    coefficients: Tensor,
+    weights: Tensor | None,
+    *,
+    connection_mode: str,
+    scale: float,
+    needs: tuple[bool, bool, bool, bool],
+) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
+    operands = (left, right, coefficients, weights)
+    actual_needs = (needs[0], needs[1], needs[2], needs[3] and weights is not None)
+    if not any(actual_needs):
+        return None, None, None, None
+    with native_autograd():
+        leaves = tuple(
+            value.detach().requires_grad_() if need and value is not None and not value.requires_grad else value
+            for value, need in zip(operands, actual_needs, strict=True)
+        )
+        views = independent_grad_views(leaves, actual_needs)
+        active = tuple(value for value, need in zip(views, actual_needs, strict=True) if need and value is not None)
+        output = _coupling_tensor_product_native(
+            views[0],  # type: ignore[arg-type]
+            views[1],  # type: ignore[arg-type]
+            views[2],  # type: ignore[arg-type]
+            connection_mode=connection_mode,
+            weights=views[3],
+            scale=scale,
+        )
+        if not output.requires_grad:
+            return tuple(
+                torch.zeros_like(value) if need and value is not None else None
+                for value, need in zip(operands, actual_needs, strict=True)
+            )  # type: ignore[return-value]
+        grads = iter(
+            torch.autograd.grad(
+                output,
+                active,
+                upstream,
+                create_graph=torch.is_grad_enabled(),
+                allow_unused=True,
+                materialize_grads=True,
+            )
+        )
+    return tuple(next(grads) if need else None for need in actual_needs)  # type: ignore[return-value]
+
+
 def _coupling_tensor_product_autograd_backward(ctx, upstream: Tensor):
     left, right, coefficients, weights = ctx.saved_tensors
     needs = tuple(ctx.needs_input_grad[:4])
-    if torch.is_grad_enabled():
+    if _higher_order_grad_active() or forward_mode_active(upstream):
         if ctx.connection_mode in ("uvw", "uuw") and ctx.has_weights:
-            require_native_matmul_precision_state("tensor_product", ctx.native_matmul_state)
-        grad_left, grad_right, grad_coefficients, grad_weights = _coupling_higher_order_vjp(
+            coupling_generic._require_coupling_precision(left.dtype, ctx.input_precision, ctx.native_matmul_state)
+        grad_left, grad_right, grad_coefficients, grad_weights = _coupling_native_vjp(
             upstream,
             left,
             right,
             coefficients,
             weights if ctx.has_weights else None,
-            ctx.connection_mode,
-            ctx.scale,
-            needs,
+            connection_mode=ctx.connection_mode,
+            scale=ctx.scale,
+            needs=needs,  # type: ignore[arg-type]
         )
-    else:
-        grad_left, grad_right, grad_coefficients, grad_weights = _coupling_tensor_product_backward(
-            upstream,
-            left,
-            right,
-            coefficients,
-            weights,
-            ctx.has_weights,
-            ctx.connection_mode,
-            ctx.scale,
-            ctx.input_precision,
-            ctx.native_matmul_state,
-            *needs,
-        )
+        return grad_left, grad_right, grad_coefficients, grad_weights, None, None, None, None, None
+    grad_left, grad_right, grad_coefficients, grad_weights = _coupling_tensor_product_backward(
+        upstream,
+        left,
+        right,
+        coefficients,
+        weights,
+        ctx.has_weights,
+        ctx.connection_mode,
+        ctx.scale,
+        ctx.input_precision,
+        ctx.native_matmul_state,
+        *needs,
+    )
     return grad_left, grad_right, grad_coefficients, grad_weights, None, None, None, None, None
 
 
@@ -506,27 +511,26 @@ class _EagerCouplingTensorProduct(torch.autograd.Function):
         packed_weights = saved[6] if ctx.has_weights else None
         weights = raw_weights if ctx.has_weights else None
         need_left, need_right, need_coefficients, need_weights = ctx.needs_input_grad[:4]
-        needs = (need_left, need_right, need_coefficients, need_weights)
 
-        if torch.is_grad_enabled():
+        if _higher_order_grad_active() or forward_mode_active(upstream):
             if ctx.connection_mode in ("uvw", "uuw") and ctx.has_weights:
-                require_native_matmul_precision_state("tensor_product", ctx.native_matmul_state)
-            grad_left, grad_right, grad_coefficients, grad_weights = _coupling_higher_order_vjp(
+                coupling_generic._require_coupling_precision(left.dtype, ctx.input_precision, ctx.native_matmul_state)
+            grad_left, grad_right, grad_coefficients, grad_weights = _coupling_native_vjp(
                 upstream,
                 left,
                 right,
                 coefficients,
                 weights,
-                ctx.connection_mode,
-                ctx.scale,
-                needs,
+                connection_mode=ctx.connection_mode,
+                scale=ctx.scale,
+                needs=(need_left, need_right, need_coefficients, need_weights),
             )
             return grad_left, grad_right, grad_coefficients, grad_weights, None, None, None, None, None, None
 
         leading = ctx.leading
         batches = prod(leading)
         packed_upstream = upstream if len(leading) == 1 else upstream.reshape(batches, *upstream.shape[-2:])
-        packed_grad_left, packed_grad_right, packed_grad_weights = coupling_generic._run_backward(
+        packed_grad_left, packed_grad_right, grad_coefficients, packed_grad_weights = coupling_generic._run_backward(
             packed_upstream,
             packed_left,
             packed_right,
@@ -538,20 +542,8 @@ class _EagerCouplingTensorProduct(torch.autograd.Function):
             ctx.native_matmul_state,
             need_left=need_left,
             need_right=need_right,
+            need_coefficients=need_coefficients,
             need_weights=need_weights and ctx.has_weights,
-        )
-        grad_coefficients = (
-            _coupling_coefficients_gradient_native(
-                packed_upstream,
-                packed_left,
-                packed_right,
-                packed_weights,
-                ctx.connection_mode,
-                ctx.scale,
-                *coefficients.shape,
-            )
-            if need_coefficients
-            else None
         )
         grad_left = _restore_coupling_gradient(packed_grad_left, left, 2, leading)
         grad_right = _restore_coupling_gradient(packed_grad_right, right, 2, leading)
@@ -565,4 +557,15 @@ class _EagerCouplingTensorProduct(torch.autograd.Function):
             if (need_weights and weights is not None)
             else None
         )
-        return grad_left, grad_right, grad_coefficients, grad_weights, None, None, None, None, None, None
+        return (
+            grad_left,
+            grad_right,
+            None if grad_coefficients is None else grad_coefficients.contiguous(),
+            grad_weights,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )

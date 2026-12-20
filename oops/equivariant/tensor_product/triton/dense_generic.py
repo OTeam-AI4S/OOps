@@ -21,14 +21,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from functools import lru_cache
-
 import torch
 from torch import Tensor
 
-from oops.core import select_target_profile
-from oops.core._math import _next_power_of_two
+from oops.core._math import _ceil_div
 from oops.runtime import (
     CUDA_MAX_GRID_X,
     captured_native_matmul_precision_state,
@@ -43,32 +39,8 @@ from oops.runtime import (
 
 from .contraction import _contraction_backward
 from .contraction_forward import _tensor_product_forward
-from .profiles.sm80 import DENSE_NUM_WARPS_TARGETS
-from .profiles.sm89 import DENSE_BLOCK_IN_DIM_TARGETS
-
-
-@dataclass(frozen=True, slots=True)
-class DenseTensorProductConfig:
-    block_channels: int = 16
-    block_in_dim: int = 4
-    block_output: int = 32
-    block_k: int = 64
-    block_dim: int = 16
-    num_warps: int = 4
-
-
-_CONFIG = DenseTensorProductConfig()
-
-
-@dataclass(frozen=True, slots=True)
-class DenseTensorProductProblem:
-    edges: int
-    channels_in: int
-    dim_in: int
-    num_basis: int
-    channels_out: int
-    dim_out: int
-
+from .profiles import resolve_weighted_schedule
+from .schedule import WeightedTensorProductProblem
 
 _REQUIRED_FEATURE = {
     torch.float16: "tensor_core",
@@ -79,8 +51,12 @@ _REQUIRED_FEATURE = {
 
 def _dense_precision(features: Tensor, *, prepared_dtype: torch.dtype | None = None) -> tuple[str, int] | None:
     dtype = features.dtype if prepared_dtype is None else prepared_dtype
+    if not features.is_cuda:
+        return None
+    if dtype == torch.float64:
+        return "ieee", 0
     required_feature = _REQUIRED_FEATURE.get(dtype)
-    if not features.is_cuda or required_feature is None:
+    if required_feature is None:
         return None
     if not is_external_fake(features) and required_feature not in cuda_device_caps(features.device).features:
         return None
@@ -88,38 +64,39 @@ def _dense_precision(features: Tensor, *, prepared_dtype: torch.dtype | None = N
     return triton_dot_precision(dtype, None, state), state
 
 
-@lru_cache(maxsize=32)
-def _config(device: torch.device) -> DenseTensorProductConfig:
-    target = cuda_device_caps(device)
-    num_warps = select_target_profile(_CONFIG.num_warps, target=target, profiles=DENSE_NUM_WARPS_TARGETS)
-    block_in_dim = select_target_profile(_CONFIG.block_in_dim, target=target, profiles=DENSE_BLOCK_IN_DIM_TARGETS)
-    return replace(_CONFIG, block_in_dim=block_in_dim, num_warps=num_warps)
-
-
-def _problem(features, basis, weights):
-    return DenseTensorProductProblem(
-        features.shape[0], features.shape[1], features.shape[2], basis.shape[2], weights.shape[1], basis.shape[3]
+def _problem(features: Tensor, basis: Tensor, weights: Tensor) -> WeightedTensorProductProblem:
+    return WeightedTensorProductProblem(
+        edges=features.shape[0],
+        channels_in=features.shape[1],
+        dim_in=features.shape[2],
+        num_basis=basis.shape[2],
+        dim_out=basis.shape[3],
+        channels_out=weights.shape[1],
+        out_segments=features.shape[0],
+        dtype=features.dtype,
     )
 
 
 def _require_dense_precision(dtype: torch.dtype, precision: str, state: int) -> None:
+    if dtype == torch.float64:
+        return
     require_native_matmul_precision_state("weighted_tensor_product", state)
     require_triton_dot_precision("weighted_tensor_product", dtype, None, precision)
 
 
-def _triton_dense_forward(features, basis, weights, precision, state):
+def _triton_dense_forward(features: Tensor, basis: Tensor, weights: Tensor, precision: str, state: int) -> Tensor:
     with cuda_device_context(features.device):
         _require_dense_precision(features.dtype, precision, state)
-        c, p = _config(features.device), _problem(features, basis, weights)
-        c = replace(c, block_k=min(c.block_k, max(16, _next_power_of_two(max(1, p.channels_in * p.num_basis)))))
-        out = features.new_empty((p.edges, p.channels_out, p.dim_out))
-        if not out.numel() or p.channels_in * p.num_basis * p.dim_in == 0:
+        problem = _problem(features, basis, weights)
+        schedule = resolve_weighted_schedule(cuda_device_caps(features.device))
+        config = schedule.select_config(problem)
+        out = features.new_empty((problem.edges, problem.channels_out, problem.dim_out))
+        if not out.numel() or problem.channels_in * problem.num_basis * problem.dim_in == 0:
             return out.zero_()
-        features, basis, weights = (value.resolve_neg() for value in (features, basis, weights))
         programs = (
-            p.edges
-            * ((p.channels_out + c.block_output - 1) // c.block_output)
-            * ((p.dim_out + c.block_dim - 1) // c.block_dim)
+            problem.edges
+            * _ceil_div(problem.channels_out, config.block_output)
+            * _ceil_div(problem.dim_out, config.block_dim)
         )
         _tensor_product_forward[(min(programs, CUDA_MAX_GRID_X),)](
             features,
@@ -127,37 +104,60 @@ def _triton_dense_forward(features, basis, weights, precision, state):
             weights,
             features,
             out,
-            p.edges,
-            p.edges,
+            features,
+            out,
+            problem.edges,
+            problem.edges,
+            problem.edges,
+            1,
+            1,
             *features.stride(),
             *basis.stride(),
             *weights.stride(),
-            p.channels_in,
-            p.dim_in,
-            p.num_basis,
-            p.channels_out,
-            p.dim_out,
-            c.block_output,
-            c.block_k,
-            c.block_dim,
-            precision,
-            1,
-            out,
-            p.edges,
-            0,
-            1,
-            False,
-            num_warps=c.num_warps,
+            problem.channels_in,
+            problem.dim_in,
+            problem.num_basis,
+            problem.channels_out,
+            problem.dim_out,
+            DOUBLE=(features.dtype == torch.float64),
+            NEGATE_FEATURES=features.is_neg(),
+            NEGATE_BASIS=basis.is_neg(),
+            NEGATE_WEIGHTS=weights.is_neg(),
+            SEGMENTED=False,
+            INPUT_PRECISION=precision,
+            BLOCK_OUT=config.block_output,
+            BLOCK_K=config.block_k,
+            BLOCK_DIM=config.block_dim,
+            FRAGMENT_EDGES=config.fragment_edges,
+            num_warps=config.forward_num_warps,
         )
         return out
 
 
-def _triton_dense_backward(grad, features, basis, weights, precision, state, need_features, need_basis, need_weights):
+def _triton_dense_backward(
+    grad: Tensor,
+    features: Tensor,
+    basis: Tensor,
+    weights: Tensor,
+    precision: str,
+    state: int,
+    need_features: bool,
+    need_basis: bool,
+    need_weights: bool,
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     with cuda_device_context(features.device):
         _require_dense_precision(features.dtype, precision, state)
-        c = _config(features.device)
-        c = replace(c, block_k=min(c.block_k, max(16, _next_power_of_two(max(1, features.shape[1] * basis.shape[2])))))
-        block_input = min(c.block_in_dim, _next_power_of_two(max(_CONFIG.block_in_dim, features.shape[2])))
+        problem = WeightedTensorProductProblem(
+            edges=features.shape[0],
+            channels_in=features.shape[1],
+            dim_in=features.shape[2],
+            num_basis=basis.shape[2],
+            dim_out=basis.shape[3],
+            channels_out=grad.shape[1],
+            out_segments=grad.shape[0],
+            dtype=features.dtype,
+        )
+        config = resolve_weighted_schedule(cuda_device_caps(features.device)).select_config(problem)
         return _contraction_backward(
             grad,
             features,
@@ -167,11 +167,8 @@ def _triton_dense_backward(grad, features, basis, weights, precision, state, nee
             precision,
             (need_features, need_basis, need_weights),
             segmented=False,
-            block_channels=c.block_channels,
-            block_input=block_input,
-            block_output=c.block_output,
-            block_reduction=c.block_k,
-            block_degree=c.block_dim,
-            feature_num_warps=c.num_warps,
-            weight_num_warps=c.num_warps,
+            block_output=config.block_output,
+            block_reduction=config.block_k,
+            block_degree=config.block_dim,
+            num_warps=config.backward_num_warps,
         )

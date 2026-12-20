@@ -25,12 +25,24 @@ from math import sqrt
 
 import torch
 from torch import Tensor
+from torch.fx.experimental.symbolic_shapes import has_free_unbacked_symbols
 
-from oops.runtime import prepare_cuda_autocast_operands, require_same_device, require_shape, require_shape_match
+from oops.runtime import (
+    broadcast_shapes,
+    forward_mode_active,
+    functorch_transforms_active,
+    is_tracing,
+    prepare_cuda_autocast_operands,
+    require_same_device,
+    require_shape_match,
+    unsupported,
+)
 
 from .autocast import _cpu_autocast_dtype
-from .layout import _check_common_tensor_properties
-from .weighted_tensor_product import weighted_tensor_product
+from .layout import _check_common_tensor_properties, _connection, _irrep_factor
+from .native import _coupling_tensor_product_native
+from .triton.coupling_ops import supports_coupling_tensor_product, triton_coupling_tensor_product
+from .triton.dense_generic import _dense_precision
 
 
 def tensor_product(
@@ -57,7 +69,7 @@ def tensor_product(
             for ``uuu``. Only ``uvw`` requires weights.
         normalization: Representation normalization. ``"component"`` scales the
             coupling by ``sqrt(K)``, ``"norm"`` by ``sqrt(I * J)``, and ``"none"``
-            leaves it unchanged. Cross-path normalization belongs to the caller.
+            leaves it unchanged. Use ``"none"`` when applying a ``TensorProductPlan`` path weight.
 
     Returns:
         Coupled features shaped ``(..., channels, K)``. The output has ``W``
@@ -69,6 +81,7 @@ def tensor_product(
         ValueError: Devices, dimensions, connection mode or normalization disagree.
         TypeError: Operands do not share a floating dtype outside CUDA autocast.
         RuntimeError: Leading dimensions cannot broadcast.
+        OOpsUnsupportedError: Unsupported CUDA layout/dtype or precision state mismatch.
 
     Examples:
         >>> import torch
@@ -88,51 +101,74 @@ def tensor_product(
     weights = None if weights is None else prepared[3]
     if left.ndim < 2 or right.ndim < 2 or coefficients.ndim != 3:
         raise ValueError("tensor_product requires left(..., U, I), right(..., V, J) and coefficients(I, J, K)")
-    u, i = left.shape[-2:]
-    v, j = right.shape[-2:]
-    require_shape_match(coefficients.shape[:2], (i, j), "coefficient axes must match the input representations")
-    _check_channels(connection_mode, u, v, weights)
+    left_channels, left_dim = left.shape[-2:]
+    right_channels, right_dim = right.shape[-2:]
+    output_dim = coefficients.shape[-1]
+    require_shape_match(
+        coefficients.shape[:2],
+        (left_dim, right_dim),
+        "coefficient axes must match the input representations",
+    )
+    weight_channels = weights.shape[-1] if weights is not None and weights.ndim else None
+    weight_shape, output_channels, _ = _connection(connection_mode, left_channels, right_channels, weight_channels)
+    if weights is not None:
+        require_shape_match(
+            weights.shape[-len(weight_shape) :],
+            weight_shape,
+            f"{connection_mode} weight channels must match inputs",
+        )
+    scale = 1.0 if normalization == "none" else sqrt(_irrep_factor(normalization, left_dim, right_dim, output_dim))
 
-    if normalization == "component":
-        coefficients = coefficients * sqrt(coefficients.shape[-1])
-    elif normalization == "norm":
-        coefficients = coefficients * sqrt(i * j)
-    elif normalization != "none":
-        raise ValueError("normalization must be 'component', 'norm', or 'none'")
+    active_operands = (left, right, coefficients) if weights is None else (left, right, coefficients, weights)
+    symbolic = is_tracing(*active_operands) and any(has_free_unbacked_symbols(operand) for operand in active_operands)
+    prefixes = (
+        (left.shape[:-2], right.shape[:-2])
+        if weights is None
+        else (left.shape[:-2], right.shape[:-2], weights.shape[: -len(weight_shape)])
+    )
+    leading = broadcast_shapes(*prefixes, symbolic=symbolic) if symbolic else tuple(torch.broadcast_shapes(*prefixes))
 
-    if connection_mode in ("uvw", "uvuv"):
-        basis = torch.einsum("...vj,ijk->...ivk", right, coefficients)
-        if connection_mode == "uvw":
-            if weights is None:
-                raise ValueError("uvw requires weights")
-            return weighted_tensor_product(left, basis, weights.movedim(-1, -3).flatten(-2))
-        output = torch.einsum("...ui,...ivk->...uvk", left, basis)
-        if weights is not None:
-            output = output * weights.unsqueeze(-1)
-        return output.flatten(-3, -2)
+    if left.is_cuda:
+        if not supports_coupling_tensor_product(left, right, coefficients, weights):
+            raise unsupported(
+                "tensor_product",
+                "requires strided CUDA float16, bfloat16, float32, or float64 tensors",
+                dtype=left.dtype,
+            )
+        if not symbolic and not functorch_transforms_active() and not forward_mode_active(*active_operands):
+            resolved_precision = _dense_precision(left)
+            if resolved_precision is None:
+                raise unsupported(
+                    "tensor_product",
+                    "requires CUDA float16, bfloat16, float32, or float64 tensors",
+                    dtype=left.dtype,
+                )
+            input_precision, native_matmul_state = resolved_precision
+            triton_scale = (
+                1.0
+                if normalization == "none"
+                else sqrt(int(_irrep_factor(normalization, left_dim, right_dim, output_dim)))
+            )
+            return triton_coupling_tensor_product(
+                left,
+                right,
+                coefficients,
+                connection_mode=connection_mode,
+                weights=weights,
+                scale=triton_scale,
+                input_precision=input_precision,
+                native_matmul_state=native_matmul_state,
+                leading=leading,
+                output_channels=output_channels,
+            )
 
-    if connection_mode == "uvu":
-        right = right.sum(-2, keepdim=True) if weights is None else weights @ right
-    elif connection_mode == "uvv":
-        left = left.sum(-2, keepdim=True) if weights is None else weights.mT @ left
-    products = left.unsqueeze(-1) * right.unsqueeze(-2)
-    output = products.flatten(-2) @ coefficients.flatten(0, 1)
-    if connection_mode == "uuw":
-        return output.sum(-2, keepdim=True) if weights is None else weights.mT @ output
-    if connection_mode == "uuu" and weights is not None:
-        return output * weights.unsqueeze(-1)
-    return output
-
-
-def _check_channels(mode: str, u: int, v: int, weights: Tensor | None) -> None:
-    if mode not in ("uvw", "uvu", "uvv", "uuw", "uuu", "uvuv"):
-        raise ValueError(f"unknown connection mode {mode!r}")
-    if mode in ("uuw", "uuu"):
-        require_shape(u == v, f"{mode} requires equal input channel counts")
-    if weights is None:
-        return
-    inputs = (u,) if mode in ("uuw", "uuu") else (u, v)
-    trailing = len(inputs) + int(mode.endswith("w"))
-    if weights.ndim < trailing:
-        raise ValueError(f"{mode} requires at least {trailing} weight axes")
-    require_shape_match(weights.shape[-trailing:][: len(inputs)], inputs, f"{mode} weight channels must match inputs")
+    return _coupling_tensor_product_native(
+        left,
+        right,
+        coefficients,
+        connection_mode=connection_mode,
+        weights=weights,
+        scale=scale,
+        symbolic=symbolic,
+        leading=leading,
+    )

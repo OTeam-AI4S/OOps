@@ -22,25 +22,28 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from math import prod
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
+from torch._prims_common import is_contiguous
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from oops.runtime import (
     HALF_DTYPES,
     STANDARD_FLOAT_DTYPES,
     empty_with_dependencies,
+    expand_to_shape,
     is_compiling,
     resolve_neg_for_layout,
 )
 
-from ..clebsch_gordan import clebsch_gordan
+from ..clebsch_gordan import _cached_clebsch_gordan
 from .adjoint import _empty_tensor_product_output
 from .autocast import _cpu_autocast_dtype
 from .instructions import TensorProductInstruction
+from .layout import _coupling_weight_trailing_ndim
 from .native_plan import _cast_projection_operand, _execute_paths, _plan_execution
 
 if TYPE_CHECKING:
@@ -58,9 +61,11 @@ def _weighted_tensor_product_native(features: Tensor, basis: Tensor, radial_weig
 
     if is_compiling() and features.device.type in ("cpu", "cuda"):
         features, basis, radial_weights = (resolve_neg_for_layout(value) for value in (features, basis, radial_weights))
-    if features.is_cuda and features.dtype in HALF_DTYPES:
+    if features.is_cuda:
         with torch.autocast("cuda", enabled=False):
-            return _contract(features.float(), basis.float(), radial_weights.float()).to(features.dtype)
+            if features.dtype in HALF_DTYPES:
+                return _contract(features.float(), basis.float(), radial_weights.float()).to(features.dtype)
+            return _contract(features, basis, radial_weights)
     return _contract(features, basis, radial_weights)
 
 
@@ -99,7 +104,6 @@ def _equivariant_tensor_product_native(
             or not any(active for _, _, active in runs)
             or any(statically_known_true(size == 0) for size in (*features.shape[:-2], *basis.shape[:-3]))
         )
-        and features.is_cuda
         and all(value.layout is torch.strided for value in operands)
         and features.dtype in (*STANDARD_FLOAT_DTYPES, torch.float64)
     ):
@@ -116,90 +120,15 @@ def _equivariant_tensor_product_native(
         )
     if is_compiling() and features.device.type in ("cpu", "cuda"):
         features, basis, weights = (resolve_neg_for_layout(value) for value in (features, basis, weights))
+    if features.is_cuda:
+        with torch.autocast("cuda", enabled=False):
+            if features.dtype in HALF_DTYPES:
+                original_dtype = features.dtype
+                return _execute_paths(
+                    output_shape, features.float(), basis.float(), weights.float(), blocks, runs, chunk_rows
+                ).to(original_dtype)
+            return _execute_paths(output_shape, features, basis, weights, blocks, runs, chunk_rows)
     return _execute_paths(output_shape, features, basis, weights, blocks, runs, chunk_rows)
-
-
-def _coupling_output_channels(
-    connection_mode: str,
-    left_channels: int,
-    right_channels: int,
-    weight_channels: int | None,
-) -> int:
-    if connection_mode in ("uvw", "uuw"):
-        return 1 if weight_channels is None else weight_channels
-    if connection_mode in ("uvu", "uuu"):
-        return left_channels
-    if connection_mode == "uvuv":
-        return left_channels * right_channels
-    return right_channels
-
-
-def _coupling_weight_trailing_ndim(connection_mode: str) -> int:
-    if connection_mode == "uvw":
-        return 3
-    if connection_mode == "uuu":
-        return 1
-    return 2
-
-
-def _pack_coupling_operand(operand: Tensor, trailing_ndim: int, leading: tuple[int, ...], batches: int) -> Tensor:
-    if is_compiling():
-        operand = resolve_neg_for_layout(operand)
-    prefix = operand.shape[:-trailing_ndim]
-    if len(leading) == 1 and len(prefix) == 1 and prefix[0] == batches:
-        return operand
-    if not prefix:
-        return operand.unsqueeze(0).expand(batches, *operand.shape)
-    if all(type(size) is int for size in prefix) and prod(prefix) == 1:
-        single = operand[(0,) * len(prefix)]
-        return single.unsqueeze(0).expand(batches, *single.shape)
-    return operand.expand(*leading, *operand.shape[-trailing_ndim:]).reshape(batches, *operand.shape[-trailing_ndim:])
-
-
-def _restore_coupling_gradient(
-    gradient: Tensor | None,
-    operand: Tensor,
-    trailing_ndim: int,
-    leading: tuple[int, ...],
-) -> Tensor | None:
-    if gradient is None:
-        return None
-    prefix = operand.shape[:-trailing_ndim]
-    if gradient.shape[0] == 1 and (not prefix or (all(type(size) is int for size in prefix) and prod(prefix) == 1)):
-        return gradient.reshape(operand.shape).to(operand.dtype)
-    if tuple(prefix) == tuple(leading):
-        return gradient.reshape(operand.shape).to(operand.dtype)
-    return (
-        gradient.reshape(*leading, *operand.shape[-trailing_ndim:])
-        .sum_to_size(operand.shape)
-        .contiguous()
-        .to(operand.dtype)
-    )
-
-
-def _pack_plan_operand(operand: Tensor, leading: tuple[int, ...], batches: int) -> Tensor:
-    if is_compiling():
-        operand = resolve_neg_for_layout(operand)
-    prefix = operand.shape[:-1]
-    if len(leading) == 1 and len(prefix) == 1 and prefix[0] == batches:
-        return operand
-    if not prefix:
-        return operand.unsqueeze(0).expand(batches, operand.shape[-1])
-    if all(type(size) is int for size in prefix) and prod(prefix) == 1:
-        single = operand[(0,) * len(prefix)]
-        return single.unsqueeze(0).expand(batches, single.shape[-1])
-    return operand.expand(*leading, operand.shape[-1]).reshape(batches, operand.shape[-1])
-
-
-def _restore_plan_gradient(gradient: Tensor | None, operand: Tensor, leading: tuple[int, ...]) -> Tensor | None:
-    if gradient is None:
-        return None
-    prefix = operand.shape[:-1]
-    if gradient.shape[0] == 1 and (not prefix or (all(type(size) is int for size in prefix) and prod(prefix) == 1)):
-        return gradient.reshape(operand.shape).to(operand.dtype)
-    if tuple(prefix) == tuple(leading):
-        return gradient.reshape(operand.shape).to(operand.dtype)
-    return gradient.reshape(*leading, operand.shape[-1]).sum_to_size(operand.shape).contiguous().to(operand.dtype)
 
 
 def _coupling_tensor_product_native(
@@ -210,8 +139,18 @@ def _coupling_tensor_product_native(
     connection_mode: str,
     weights: Tensor | None,
     scale: float,
+    symbolic: bool = False,
+    leading: tuple[int, ...] | None = None,
 ) -> Tensor:
     r"""Pure-PyTorch ATen Clebsch–Gordan coupling across all connection modes."""
+    if symbolic and leading is not None:
+        left = expand_to_shape(left, (*leading, *left.shape[-2:]), "input dimensions cannot broadcast")
+        right = expand_to_shape(right, (*leading, *right.shape[-2:]), "input dimensions cannot broadcast")
+        if weights is not None:
+            weight_tail = _coupling_weight_trailing_ndim(connection_mode)
+            weights = expand_to_shape(
+                weights, (*leading, *weights.shape[-weight_tail:]), "input dimensions cannot broadcast"
+            )
     if is_compiling() and left.device.type in ("cpu", "cuda"):
         left = resolve_neg_for_layout(left)
         right = resolve_neg_for_layout(right)
@@ -219,7 +158,7 @@ def _coupling_tensor_product_native(
         if weights is not None:
             weights = resolve_neg_for_layout(weights)
 
-    upcast_half = left.is_cuda and left.dtype in HALF_DTYPES
+    upcast_half = left.dtype in HALF_DTYPES
     original_dtype = left.dtype
     if upcast_half:
         left = left.float()
@@ -228,7 +167,7 @@ def _coupling_tensor_product_native(
         if weights is not None:
             weights = weights.float()
 
-    with torch.autocast("cuda", enabled=False):
+    with torch.autocast("cuda", enabled=False) if left.is_cuda else nullcontext():
         output = _contract_coupling_native(
             left,
             right,
@@ -295,122 +234,21 @@ def _contract_coupling_native(
     return output
 
 
-def _coupling_coefficients_gradient_native(
-    upstream: Tensor,
-    left: Tensor,
-    right: Tensor,
-    weights: Tensor | None,
-    connection_mode: str,
-    scale: float,
-    left_dim: int,
-    right_dim: int,
-    output_dim: int,
-) -> Tensor:
-    batches = upstream.shape[0]
-    work_dtype = torch.float64 if upstream.dtype == torch.float64 else torch.float32
-    grad_coefficients = torch.zeros((left_dim * right_dim, output_dim), dtype=work_dtype, device=upstream.device)
-    if batches == 0:
-        return grad_coefficients.reshape(left_dim, right_dim, output_dim).to(upstream.dtype)
-    left_channels = left.shape[1]
-    right_channels = right.shape[1]
-    chunk_rows = max(
-        1,
-        min(
-            batches,
-            (8 << 20)
-            // max(
-                1,
-                max(left_channels, right_channels) * left_dim * right_dim * grad_coefficients.element_size(),
-            ),
-        ),
-    )
-    with torch.autocast("cuda", enabled=False):
-        for start in range(0, batches, chunk_rows):
-            stop = min(batches, start + chunk_rows)
-            left_chunk = left[start:stop].resolve_neg().to(work_dtype)
-            right_chunk = right[start:stop].resolve_neg().to(work_dtype)
-            upstream_chunk = upstream[start:stop].resolve_neg().to(work_dtype)
-            weights_chunk = None if weights is None else weights[start:stop].resolve_neg().to(work_dtype)
-            if connection_mode == "uuu":
-                if weights_chunk is not None:
-                    upstream_chunk = upstream_chunk * weights_chunk.unsqueeze(-1)
-                outer_chunk = (left_chunk.unsqueeze(-1) * right_chunk.unsqueeze(-2)).reshape(-1, left_dim * right_dim)
-                grad_coefficients.addmm_(outer_chunk.T, upstream_chunk.reshape(-1, output_dim))
-            elif connection_mode == "uvu":
-                projected_right = (
-                    right_chunk.sum(-2, keepdim=True)
-                    if weights_chunk is None
-                    else torch.matmul(weights_chunk, right_chunk)
-                )
-                outer_chunk = (left_chunk.unsqueeze(-1) * projected_right.unsqueeze(-2)).reshape(
-                    -1, left_dim * right_dim
-                )
-                grad_coefficients.addmm_(outer_chunk.T, upstream_chunk.reshape(-1, output_dim))
-            elif connection_mode == "uvv":
-                projected_left = (
-                    left_chunk.sum(-2, keepdim=True)
-                    if weights_chunk is None
-                    else torch.matmul(weights_chunk.mT, left_chunk)
-                )
-                outer_chunk = (projected_left.unsqueeze(-1) * right_chunk.unsqueeze(-2)).reshape(
-                    -1, left_dim * right_dim
-                )
-                grad_coefficients.addmm_(outer_chunk.T, upstream_chunk.reshape(-1, output_dim))
-            elif connection_mode == "uuw":
-                projected_upstream = (
-                    upstream_chunk.expand(-1, left_channels, -1)
-                    if weights_chunk is None
-                    else torch.matmul(weights_chunk, upstream_chunk)
-                )
-                outer_chunk = (left_chunk.unsqueeze(-1) * right_chunk.unsqueeze(-2)).reshape(-1, left_dim * right_dim)
-                grad_coefficients.addmm_(outer_chunk.T, projected_upstream.reshape(-1, output_dim))
-            elif connection_mode == "uvuv":
-                reshaped_upstream = upstream_chunk.reshape(stop - start, left_channels, right_channels, output_dim)
-                if weights_chunk is not None:
-                    reshaped_upstream = reshaped_upstream * weights_chunk.unsqueeze(-1)
-                left_upstream = torch.matmul(
-                    left_chunk.mT,
-                    reshaped_upstream.reshape(stop - start, left_channels, right_channels * output_dim),
-                )
-                permuted_upstream = left_upstream.reshape(stop - start, left_dim, right_channels, output_dim).movedim(
-                    2, 1
-                )
-                for left_axis in range(left_dim):
-                    grad_coefficients[left_axis * right_dim : (left_axis + 1) * right_dim].addmm_(
-                        right_chunk.reshape(-1, right_dim).T,
-                        permuted_upstream[:, :, left_axis, :].reshape(-1, output_dim),
-                    )
-            elif connection_mode == "uvw":
-                assert weights_chunk is not None
-                flattened_weights = weights_chunk.reshape(
-                    stop - start, left_channels * right_channels, weights_chunk.shape[-1]
-                )
-                pair_cotangent = torch.matmul(flattened_weights, upstream_chunk).reshape(
-                    stop - start, left_channels, right_channels, output_dim
-                )
-                left_upstream = torch.matmul(
-                    left_chunk.mT,
-                    pair_cotangent.reshape(stop - start, left_channels, right_channels * output_dim),
-                )
-                permuted_upstream = left_upstream.reshape(stop - start, left_dim, right_channels, output_dim).movedim(
-                    2, 1
-                )
-                for left_axis in range(left_dim):
-                    grad_coefficients[left_axis * right_dim : (left_axis + 1) * right_dim].addmm_(
-                        right_chunk.reshape(-1, right_dim).T,
-                        permuted_upstream[:, :, left_axis, :].reshape(-1, output_dim),
-                    )
-    return (grad_coefficients * scale).reshape(left_dim, right_dim, output_dim).to(upstream.dtype)
-
-
 def _tensor_product_plan_native(
     plan: TensorProductPlan,
     left: Tensor,
     right: Tensor,
     weights: Tensor | None,
     leading: tuple[int, ...],
+    *,
+    symbolic: bool = False,
 ) -> Tensor:
-    r"""Pure-PyTorch ATen multi-path execution for CPU, float64, functorch, and higher-order AD."""
+    r"""Pure-PyTorch ATen multi-path execution."""
+    if symbolic:
+        left = expand_to_shape(left, (*leading, left.shape[-1]), "input dimensions cannot broadcast")
+        right = expand_to_shape(right, (*leading, right.shape[-1]), "input dimensions cannot broadcast")
+        if weights is not None:
+            weights = expand_to_shape(weights, (*leading, weights.shape[-1]), "input dimensions cannot broadcast")
     output_total_dim = plan.irreps_out.dim
     operands = (left, right) if weights is None else (left, right, weights)
     if not plan.instructions or output_total_dim == 0:
@@ -441,7 +279,7 @@ def _tensor_product_plan_native(
             path_weights = weights[..., instruction.weight_slice].reshape(*weights.shape[:-1], *instruction.path_shape)
         else:
             path_weights = None
-        coefficients = clebsch_gordan(
+        coefficients = _cached_clebsch_gordan(
             left_irrep.l,
             right_irrep.l,
             output_irrep.l,
@@ -456,9 +294,9 @@ def _tensor_product_plan_native(
             weights=path_weights,
             scale=float(instruction.path_weight),
         )
-        flattened = coupled.reshape(*coupled.shape[:-2], output_channels * output_irrep.dim)
-        if tuple(flattened.shape[:-1]) != tuple(leading):
-            flattened = flattened.expand(*leading, output_channels * output_irrep.dim)
+        flattened = coupled.reshape(*coupled.shape[:-2], output_channels * output_irrep.dim).expand(
+            *leading, output_channels * output_irrep.dim
+        )
         output_contributions[instruction.i_out].append(flattened)
 
     output_blocks: list[Tensor] = []
@@ -482,5 +320,5 @@ def _tensor_product_plan_native(
         zero = torch.zeros((), device=left.device, dtype=left.dtype)
         return empty_with_dependencies(zero, *operands).pow(len(operands)).expand(*leading, 0).clone()
     if len(output_blocks) == 1:
-        return output_blocks[0].clone() if not output_blocks[0].is_contiguous() else output_blocks[0]
+        return output_blocks[0].clone() if not is_contiguous(output_blocks[0], false_if_dde=True) else output_blocks[0]
     return torch.cat(output_blocks, dim=-1)

@@ -85,11 +85,12 @@ def _dense_tensor_product_adjoint(
 ) -> tuple[Tensor | None, ...]:
     if _has_empty_tensor_product(features, basis, grad.shape):
         return _empty_tensor_product_adjoint((features, basis, weights), needs, cotangent=grad)
-    # Keep the two contractions connected in FP32, including during higher-order AD.
+    # Keep the two contractions connected in at least FP32, including during higher-order AD.
     dtype = grad.dtype
-    grad = grad.float()
+    work_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+    grad = grad.to(work_dtype)
     features, basis, weights = (
-        value.float() if read else value
+        value.to(work_dtype) if read else value
         for value, read in zip((features, basis, weights), _tensor_product_adjoint_reads(needs), strict=True)
     )
     cin, din = features.shape[-2:]

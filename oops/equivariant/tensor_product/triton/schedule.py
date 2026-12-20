@@ -21,51 +21,48 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 
-from oops.core._math import _ceil_div, _next_power_of_two, _require_power_of_two
-from oops.runtime import CUDA_MAX_GRID_X, is_compiling
+from oops.core import LaunchProfile, select_launch_config, validate_positive_parameters
+from oops.core._math import _require_power_of_two
+from oops.runtime import is_compiling
 from oops.runtime.tiles import _require_num_warps
 
 
 @dataclass(frozen=True, slots=True)
 class TensorProductConfig:
-
-    block_channels: int
-    block_in_dim: int
-    block_output: int
-    block_k: int
-    block_dim: int
-    forward_num_warps: int
-    grad_features_basis_num_warps: int
-    grad_radial_num_warps: int
-    merge_block_output: int = 64
-    merge_num_warps: int = 4
+    block_output: int = 32
+    block_k: int = 64
+    block_dim: int = 16
+    fragment_edges: int = 64
+    forward_num_warps: int = 4
+    backward_num_warps: int = 4
 
     def __post_init__(self) -> None:
+        validate_positive_parameters(
+            block_output=self.block_output,
+            block_k=self.block_k,
+            block_dim=self.block_dim,
+            fragment_edges=self.fragment_edges,
+            forward_num_warps=self.forward_num_warps,
+            backward_num_warps=self.backward_num_warps,
+        )
         for name, value in (
-            ("block_channels", self.block_channels),
-            ("block_in_dim", self.block_in_dim),
             ("block_output", self.block_output),
             ("block_k", self.block_k),
             ("block_dim", self.block_dim),
-            ("merge_block_output", self.merge_block_output),
+            ("fragment_edges", self.fragment_edges),
         ):
             _require_power_of_two(f"weighted tensor-product {name}", value)
-        for value in (
-            self.forward_num_warps,
-            self.grad_features_basis_num_warps,
-            self.grad_radial_num_warps,
-            self.merge_num_warps,
-        ):
+        for value in (self.forward_num_warps, self.backward_num_warps):
             _require_num_warps("weighted tensor-product num_warps", value)
 
 
 @dataclass(frozen=True, slots=True)
 class WeightedTensorProductProblem:
-
     edges: int
     channels_in: int
     dim_in: int
@@ -77,42 +74,67 @@ class WeightedTensorProductProblem:
 
 
 @dataclass(frozen=True, slots=True)
+class WeightedTensorProductRule:
+    config: TensorProductConfig
+    max_reduction: int | None = None
+    max_output: int | None = None
+
+    def can_implement(self, problem: WeightedTensorProductProblem) -> bool:
+        del problem
+        return True
+
+    def is_preferred(self, problem: WeightedTensorProductProblem) -> bool:
+        if self.max_output is not None and problem.channels_out > self.max_output:
+            return False
+        if self.max_reduction is not None and (problem.channels_in * problem.num_basis) > self.max_reduction:
+            return False
+        return True
+
+
+@dataclass(frozen=True, slots=True)
 class WeightedTensorProductPlan:
     problem: WeightedTensorProductProblem
     config: TensorProductConfig
     input_precision: str
-    forward_segment_parts: int = 1
-    merge_grid: tuple[int, ...] | None = None
 
 
-def _resolve_weighted_tensor_product_plan(
-    problem: WeightedTensorProductProblem,
-    config: TensorProductConfig,
-    input_precision: str,
-) -> WeightedTensorProductPlan:
-    tile = replace(
-        config,
-        block_k=min(config.block_k, max(16, _next_power_of_two(max(1, problem.channels_in * problem.num_basis)))),
+@dataclass(frozen=True, slots=True)
+class WeightedTensorProductSchedule:
+    profile: LaunchProfile[WeightedTensorProductProblem, TensorProductConfig]
+
+    def select_config(self, problem: WeightedTensorProductProblem) -> TensorProductConfig:
+        if is_compiling():
+            return select_launch_config(problem, self.profile)
+        return _select_cached_weighted_config(
+            self.profile,
+            problem.channels_in,
+            problem.num_basis,
+            problem.channels_out,
+        )
+
+    def resolve(self, problem: WeightedTensorProductProblem, input_precision: str) -> WeightedTensorProductPlan:
+        return WeightedTensorProductPlan(
+            problem=problem,
+            config=self.select_config(problem),
+            input_precision=input_precision,
+        )
+
+
+@lru_cache(maxsize=512)
+def _select_cached_weighted_config(
+    profile: LaunchProfile[WeightedTensorProductProblem, TensorProductConfig],
+    channels_in: int,
+    num_basis: int,
+    channels_out: int,
+) -> TensorProductConfig:
+    problem = WeightedTensorProductProblem(
+        edges=1,
+        channels_in=channels_in,
+        dim_in=1,
+        num_basis=num_basis,
+        dim_out=1,
+        channels_out=channels_out,
+        out_segments=1,
+        dtype=torch.float32,
     )
-    parts = _forward_segment_parts(problem, tile)
-    if parts == 1:
-        return WeightedTensorProductPlan(problem, tile, input_precision)
-    output_features = problem.channels_out * problem.dim_out
-    merge_grid = (min(problem.out_segments * _ceil_div(output_features, tile.merge_block_output), CUDA_MAX_GRID_X),)
-    return WeightedTensorProductPlan(problem, tile, input_precision, parts, merge_grid)
-
-
-def _forward_segment_parts(problem: WeightedTensorProductProblem, tile: TensorProductConfig) -> int:
-    if is_compiling() or isinstance(problem.edges, torch.SymInt) or isinstance(problem.out_segments, torch.SymInt):
-        return 1
-    if not problem.out_segments:
-        return 1
-    average_edges = problem.edges // problem.out_segments
-    output_tiles = _ceil_div(problem.channels_out, tile.block_output) * _ceil_div(problem.dim_out, tile.block_dim)
-    programs = problem.out_segments * output_tiles
-    if average_edges < 256 or programs >= 128:
-        return 1
-    parts = min(32, 1 << ((average_edges // 64).bit_length() - 1))
-    while parts > 1 and (programs * (parts // 2) >= 128 or programs * parts > CUDA_MAX_GRID_X):
-        parts //= 2
-    return parts
+    return select_launch_config(problem, profile)

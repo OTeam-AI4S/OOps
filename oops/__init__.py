@@ -38,6 +38,7 @@ from .equivariant.se3_basis.se3_basis import se3_basis
 from .equivariant.spherical_harmonics.spherical_harmonics import spherical_harmonics
 from .equivariant.tensor_product.equivariant_tensor_product import equivariant_tensor_product
 from .equivariant.tensor_product.instructions import TensorProductInstruction, degree_dimension
+from .equivariant.tensor_product.plan import TensorProductPlan
 from .equivariant.tensor_product.tensor_product import tensor_product
 from .equivariant.tensor_product.weighted_tensor_product import weighted_tensor_product
 from .equivariant.tensor_product.weighted_tensor_product_csr_sum import weighted_tensor_product_csr_sum
@@ -83,6 +84,7 @@ __all__ = [
     "Irreps",
     "OOpsUnsupportedError",
     "TensorProductInstruction",
+    "TensorProductPlan",
     "__version__",
     "adaptive_layer_norm",
     "affine_gap_alignment",

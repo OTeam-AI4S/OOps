@@ -29,10 +29,6 @@ from oops.core._math import _require_power_of_two
 from oops.runtime import CUDA_MAX_GRID_X, is_compiling
 from oops.runtime.tiles import _require_num_warps
 
-MAX_FUSED_COUPLING_DIM = 16
-MAX_STATIC_COUPLING_DIM = 9
-SHARED_WEIGHTS_ATOMIC_SPLITS = 64
-
 
 def _bucket_coupling_dim(dim: int) -> int:
     if dim <= 4:

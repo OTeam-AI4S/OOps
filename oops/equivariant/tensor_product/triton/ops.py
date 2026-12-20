@@ -22,17 +22,22 @@
 from __future__ import annotations
 
 import torch
+import torch.autograd.forward_ad as forward_ad
 from torch import Tensor
+from torch._C import _functorch
 
 from oops.runtime import (
     autograd_function_active,
     captured_native_matmul_precision_state,
+    disable_functorch,
+    forward_mode_active,
     functorch_transforms_active,
     needs_grad,
     require_native_matmul_precision_state,
     require_triton_dot_precision,
     triton_dot_precision,
     triton_matmul_domain,
+    unwrap_functorch_tensor,
 )
 from oops.sparse.csr import canonical_segment_ids
 from oops.sparse.csr.triton.backend import rows_per_edge
@@ -44,8 +49,7 @@ from ..adjoint import (
     _tensor_product_adjoint_fake,
     _tensor_product_adjoint_live,
 )
-from .dispatch import _run_forward
-from .generic import _resolve_plan, _run_backward
+from .generic import _resolve_plan, _run_backward, _run_forward
 from .schedule import WeightedTensorProductPlan
 
 
@@ -63,13 +67,12 @@ def triton_weighted_tensor_product_csr_sum(
     inferred_segments: int,
     segment_ids: Tensor | None,
     *,
-    compiling: bool,
-    external_fake: bool,
+    tracing: bool,
     dtype: torch.dtype,
 ) -> Tensor:
     native_matmul_state = captured_native_matmul_precision_state(triton_matmul_domain(dtype))
     input_precision = triton_dot_precision(dtype, None, native_matmul_state)
-    if compiling or external_fake:
+    if tracing:
         return _weighted_tensor_product_csr_sum_forward(
             features,
             basis,
@@ -83,8 +86,7 @@ def triton_weighted_tensor_product_csr_sum(
             dtype,
         )
     plan = _resolve_plan(features, basis, radial_weights.shape[1], out_segments, input_precision, dtype)
-    transforms_active = functorch_transforms_active()
-    if transforms_active:
+    if functorch_transforms_active():
         if autograd_function_active(features, basis, radial_weights, transforms_active=True):
             return _FunctionalWeightedTensorProductCsr.apply(
                 features,
@@ -130,16 +132,92 @@ def _save_operands(ctx, features, basis, radial_weights, row_offsets, segment_id
     ctx.save_for_backward(features, basis, radial_weights, row_offsets, segment_ids)
 
 
-def _csr_adjoint(upstream, features, basis, radial_weights, row_offsets, segment_ids, needs):
+def _unwrap_optional(value: Tensor | None) -> Tensor | None:
+    while value is not None and _functorch.is_functorch_wrapped_tensor(value):
+        value = unwrap_functorch_tensor(value)
+    return value
+
+
+def _csr_adjoint(grad_out, features, basis, radial_weights, row_offsets, segment_ids, needs):
     edges, channels, _ = features.shape
+    row_offsets = _unwrap_optional(row_offsets)
+    segment_ids = _unwrap_optional(segment_ids)
     if radial_weights is None:
-        shape = (edges, upstream.shape[1], channels * basis.shape[2])
+        shape = (edges, grad_out.shape[1], channels * basis.shape[2])
         radial_weights = torch.empty((), device=features.device, dtype=features.dtype).expand(shape)
-    if _has_empty_tensor_product(features, basis, (edges, *upstream.shape[1:])):
-        return _empty_tensor_product_adjoint((features, basis, radial_weights), needs, cotangent=upstream)
-    ids = canonical_segment_ids(row_offsets, edges, segment_ids)
-    grad = rows_per_edge(upstream, ids, row_offsets.numel() - 1)
+    if _has_empty_tensor_product(features, basis, (edges, *grad_out.shape[1:])):
+        return _empty_tensor_product_adjoint((features, basis, radial_weights), needs, cotangent=grad_out)
+    with disable_functorch():
+        ids = canonical_segment_ids(row_offsets, edges, segment_ids)
+    grad = rows_per_edge(grad_out, ids, row_offsets.numel() - 1)
     return _dense_tensor_product_adjoint(grad, features, basis, radial_weights, needs)
+
+
+def _single_functorch_grad_active(
+    functorch_level: int,
+    *tensors: Tensor | None,
+) -> bool:
+    if functorch_level != 1 or forward_ad._current_level >= 0:
+        return False
+    stack = _functorch.get_interpreter_stack()
+    if len(stack) != 1 or stack[0].key() != _functorch.TransformType.Grad:
+        return False
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        unwrapped = unwrap_functorch_tensor(tensor) if _functorch.is_functorch_wrapped_tensor(tensor) else tensor
+        if _functorch.is_functorch_wrapped_tensor(unwrapped) or unwrapped.requires_grad:
+            return False
+    return True
+
+
+class _CsrTensorProductAdjoint(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, upstream, features, basis, weights, offsets, ids, plan, needs, state):
+        ctx.save_for_backward(upstream, features, basis, weights, offsets, ids)
+        ctx.set_materialize_grads(False)
+        ctx.plan = plan
+        ctx.state = state
+        return _run_backward(
+            upstream,
+            features,
+            basis,
+            weights,
+            offsets,
+            ids,
+            plan,
+            need_grad_features=needs[0],
+            need_grad_basis=needs[1],
+            need_grad_radial=needs[2],
+        )
+
+    @staticmethod
+    def backward(ctx, *directions):
+        upstream, features, basis, weights, offsets, ids = ctx.saved_tensors
+        _require_csr_precision(ctx.plan.problem.dtype, ctx.plan.input_precision, ctx.state)
+        needs = ctx.needs_input_grad
+        gradients: list[Tensor | None] = [None] * 4
+        # Each direction replaces one factor of the trilinear form. Its own
+        # derivative vanishes, and the two cross terms use the original VJP.
+        for factor, direction in enumerate(directions):
+            if direction is None:
+                continue
+            operands = [features, basis, weights]
+            operands[factor] = direction
+            if needs[0]:
+                value = _EagerWeightedTensorProductCsr.apply(
+                    *operands, offsets, ids, offsets.numel() - 1, ctx.plan, ctx.state
+                )
+                gradients[0] = value if gradients[0] is None else gradients[0] + value
+            wanted = tuple(i != factor and enabled for i, enabled in enumerate(needs[1:4]))
+            if any(wanted):
+                partials = _CsrTensorProductAdjoint.apply(
+                    upstream, *operands, offsets, ids, ctx.plan, wanted, ctx.state
+                )
+                for index, partial in enumerate(partials, 1):
+                    if partial is not None:
+                        gradients[index] = partial if gradients[index] is None else gradients[index] + partial
+        return *gradients, None, None, None, None, None
 
 
 def _planned_backward(ctx, upstream: Tensor | None):
@@ -148,7 +226,36 @@ def _planned_backward(ctx, upstream: Tensor | None):
     _require_csr_precision(ctx.plan.problem.dtype, ctx.plan.input_precision, ctx.native_matmul_state)
     features, basis, radial_weights, row_offsets, segment_ids = ctx.saved_tensors
     needs = ctx.needs_input_grad[:3]
-    if torch.is_grad_enabled() or functorch_transforms_active():
+    if functorch_transforms_active():
+        if _single_functorch_grad_active(ctx.functorch_level, upstream, features, basis, radial_weights):
+            with disable_functorch():
+                gradients = _run_backward(
+                    _unwrap_optional(upstream),  # type: ignore[arg-type]
+                    _unwrap_optional(features),  # type: ignore[arg-type]
+                    _unwrap_optional(basis),  # type: ignore[arg-type]
+                    _unwrap_optional(radial_weights),
+                    _unwrap_optional(row_offsets),  # type: ignore[arg-type]
+                    _unwrap_optional(segment_ids),
+                    ctx.plan,
+                    need_grad_features=needs[0],
+                    need_grad_basis=needs[1],
+                    need_grad_radial=needs[2],
+                )
+        else:
+            gradients = _csr_adjoint(upstream, features, basis, radial_weights, row_offsets, segment_ids, needs)
+    elif torch.is_grad_enabled() and not forward_mode_active(upstream) and features.dtype is torch.float32:
+        gradients = _CsrTensorProductAdjoint.apply(
+            upstream,
+            features,
+            basis,
+            radial_weights,
+            row_offsets,
+            segment_ids,
+            ctx.plan,
+            needs,
+            ctx.native_matmul_state,
+        )
+    elif torch.is_grad_enabled() or forward_mode_active(upstream):
         gradients = _csr_adjoint(upstream, features, basis, radial_weights, row_offsets, segment_ids, needs)
     else:
         gradients = _run_backward(
@@ -167,7 +274,6 @@ def _planned_backward(ctx, upstream: Tensor | None):
 
 
 class _FunctionalWeightedTensorProductCsr(torch.autograd.Function):
-
     @staticmethod
     def forward(
         features: Tensor,
@@ -179,7 +285,7 @@ class _FunctionalWeightedTensorProductCsr(torch.autograd.Function):
         plan: WeightedTensorProductPlan,
         native_matmul_state: int,
     ) -> Tensor:
-        del native_matmul_state
+        del segment_ids, native_matmul_state
         return _run_forward(features, basis, radial_weights, row_offsets, inferred_segments, plan)
 
     @staticmethod
@@ -198,13 +304,13 @@ class _FunctionalWeightedTensorProductCsr(torch.autograd.Function):
         _save_operands(ctx, features, basis, radial_weights, row_offsets, segment_ids)
         ctx.plan = plan
         ctx.native_matmul_state = native_matmul_state
+        ctx.functorch_level = _functorch.current_level() if functorch_transforms_active() else 0
         ctx.set_materialize_grads(False)
 
     backward = staticmethod(_planned_backward)
 
 
 class _EagerWeightedTensorProductCsr(torch.autograd.Function):
-
     @staticmethod
     def forward(
         ctx,
@@ -221,6 +327,7 @@ class _EagerWeightedTensorProductCsr(torch.autograd.Function):
         _save_operands(ctx, features, basis, radial_weights, row_offsets, segment_ids)
         ctx.plan = plan
         ctx.native_matmul_state = native_matmul_state
+        ctx.functorch_level = 0
         ctx.set_materialize_grads(False)
         return output
 
@@ -375,7 +482,7 @@ def _weighted_tensor_product_csr_sum_forward_autograd_backward(
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None, None, None, None, None, None, None, None]:
     features, basis, radial_weights, row_offsets, segment_ids = ctx.saved_tensors
     needs = ctx.needs_input_grad[:3]
-    if torch.is_grad_enabled():
+    if torch.is_grad_enabled() or forward_mode_active(upstream):
         _require_csr_precision(ctx.dtype, ctx.input_precision, ctx.native_matmul_state)
         gradients = _csr_adjoint(upstream, features, basis, radial_weights, row_offsets, segment_ids, needs)
     else:
