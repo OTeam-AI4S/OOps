@@ -24,19 +24,44 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from oops.sparse.csr.triton.indexing import bounded_edge_offset
-from oops.sparse.csr.triton.kernel import long_start_bucket
+from oops.core.triton import negate_float_bits
+from oops.sparse.csr.triton.fragments import relative_fragment_start, row_interval
+from oops.sparse.csr.triton.indexing import row_for_edge
 
 
 @triton.jit
+def _load_operand(pointer, active, NEGATE: tl.constexpr, work: tl.constexpr):
+    value = tl.load(pointer, mask=active, other=0.0)
+    if NEGATE:
+        value = tl.where(active, negate_float_bits(value), 0.0)
+    return value.to(work)
+
+
+@triton.jit(
+    do_not_specialize=(
+        "inferred_segments",
+        "out_segments",
+        "num_edges",
+        "fragment_chunks",
+        "search_steps",
+        "feature_stride",
+        "basis_stride",
+        "weight_stride",
+    ),
+)
 def _tensor_product_forward(
     features_ptr,
     basis_ptr,
     radial_ptr,
     row_offsets_ptr,
+    scratch_ptr,
+    counters_ptr,
     out_ptr,
     inferred_segments,
+    out_segments,
     num_edges,
+    fragment_chunks,
+    search_steps,
     feature_stride,
     feature_channel_stride,
     feature_degree_stride,
@@ -52,127 +77,186 @@ def _tensor_product_forward(
     num_basis: tl.constexpr,
     channels_out: tl.constexpr,
     dim_out: tl.constexpr,
-    block_out: tl.constexpr,
-    block_k: tl.constexpr,
-    block_dim: tl.constexpr,
-    input_precision: tl.constexpr,
-    segment_parts: tl.constexpr,
-    adaptive_partial_ptr,
-    out_segments,
-    long_row_edges: tl.constexpr,
-    adaptive_parts: tl.constexpr,
-    segmented: tl.constexpr,
+    DOUBLE: tl.constexpr,
+    NEGATE_FEATURES: tl.constexpr,
+    NEGATE_BASIS: tl.constexpr,
+    NEGATE_WEIGHTS: tl.constexpr,
+    SEGMENTED: tl.constexpr,
+    INPUT_PRECISION: tl.constexpr,
+    BLOCK_OUT: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_DIM: tl.constexpr,
+    FRAGMENT_EDGES: tl.constexpr,
 ) -> None:
-    output_tiles: tl.constexpr = tl.cdiv(channels_out, block_out)
-    degree_tiles: tl.constexpr = tl.cdiv(dim_out, block_dim)
-    slots = tl.cast(out_segments, tl.int64) * segment_parts
-    if long_row_edges:
-        slots = tl.cast(out_segments, tl.int64) + (tl.cast(num_edges, tl.int64) // long_row_edges) * adaptive_parts
-    for task in range(tl.program_id(0).to(tl.int64), slots * output_tiles * degree_tiles, tl.num_programs(0)):
-        slot = task // (output_tiles * degree_tiles)
-        out_block = task // degree_tiles % output_tiles
-        degree_block = task % degree_tiles
-        segment = slot // segment_parts
-        part = slot % segment_parts
-        out_offsets = out_block * block_out + tl.arange(0, block_out)
-        dim_offsets = degree_block * block_dim + tl.arange(0, block_dim)
-        k_offsets_base = tl.arange(0, block_k).to(tl.int64)
-        total_k = channels_in * num_basis
+    work: tl.constexpr = tl.float64 if DOUBLE else tl.float32
+    output_tiles: tl.constexpr = tl.cdiv(channels_out, BLOCK_OUT)
+    degree_tiles: tl.constexpr = tl.cdiv(dim_out, BLOCK_DIM)
+    tiles_per_row: tl.constexpr = output_tiles * degree_tiles
+    total_k: tl.constexpr = channels_in * num_basis
 
+    if SEGMENTED:
+        slots = tl.cast(out_segments, tl.int64) + tl.cast(fragment_chunks - 1, tl.int64)
+    else:
+        slots = tl.cast(out_segments, tl.int64)
+
+    k_offsets_base = tl.arange(0, BLOCK_K).to(tl.int64)
+
+    for task in range(tl.program_id(0).to(tl.int64), slots * tiles_per_row, tl.num_programs(0)):
+        slot = task // tiles_per_row
+        tile_id = task % tiles_per_row
+        out_block = tile_id // degree_tiles
+        degree_block = tile_id % degree_tiles
+        out_offsets = out_block * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+        dim_offsets = degree_block * BLOCK_DIM + tl.arange(0, BLOCK_DIM)
         out_mask = out_offsets < channels_out
         dim_mask = dim_offsets < dim_out
+        tile_mask = out_mask[:, None] & dim_mask[None, :]
 
-        if segmented:
-            in_range = segment < inferred_segments
-            start = bounded_edge_offset(tl.load(row_offsets_ptr + segment, mask=in_range, other=0), num_edges)
-            stop = bounded_edge_offset(tl.load(row_offsets_ptr + segment + 1, mask=in_range, other=0), num_edges)
-            length = tl.maximum(stop - start, 0)
-            stop = start + length * (part + 1) // segment_parts
-            start += length * part // segment_parts
-            active = tl.full((), True, tl.int1)
-            output_slot = slot
-            if long_row_edges:
-                if slot >= out_segments:
-                    extra = slot - out_segments
-                    bucket = extra // adaptive_parts
-                    part = extra % adaptive_parts
-                    _segment, start, stop, active = long_start_bucket(
-                        row_offsets_ptr, num_edges, inferred_segments, bucket, long_row_edges
-                    )
-                    length = tl.maximum(stop - start, 0)
-                    stop = start + length * (part + 1) // adaptive_parts
-                    start += length * part // adaptive_parts
-                    output_slot = extra
-                else:
-                    active = length < long_row_edges
-                stop = tl.where(active, stop, start)
-
+        if SEGMENTED:
+            if slot < out_segments:
+                row = slot
+                row_start, row_stop = row_interval(row_offsets_ptr, row, inferred_segments, num_edges, 1)
+                active = tl.full((), True, tl.int1)
+                split_row = (fragment_chunks > 1) & ((row_stop - row_start) >= 2 * FRAGMENT_EDGES)
+                first_chunk = row_start // FRAGMENT_EDGES
+                scratch_slot = 2 * first_chunk
+                frag_start = row_start
+            else:
+                chunk = slot - out_segments + 1
+                boundary = chunk * FRAGMENT_EDGES
+                row, row_start, row_stop, covered = row_for_edge(
+                    row_offsets_ptr,
+                    boundary,
+                    inferred_segments,
+                    num_edges,
+                    False,
+                    1,
+                    search_steps,
+                    tl.int64,
+                )
+                frag_start = relative_fragment_start(row_start, chunk, FRAGMENT_EDGES)
+                active = covered & (row_start < boundary) & ((row_stop - frag_start) >= FRAGMENT_EDGES)
+                split_row = tl.full((), True, tl.int1)
+                first_chunk = row_start // FRAGMENT_EDGES
+                scratch_slot = 2 * chunk + 1
+            frag_stop = tl.where(
+                active,
+                tl.where((row_stop - frag_start) < 2 * FRAGMENT_EDGES, row_stop, frag_start + FRAGMENT_EDGES),
+                frag_start,
+            )
         else:
-            start, stop = slot, slot + 1
+            row = slot
+            row_start = slot
+            row_stop = slot + 1
+            frag_start = slot
+            frag_stop = slot + 1
             active = tl.full((), True, tl.int1)
-            output_slot = slot
+            split_row = tl.full((), False, tl.int1)
+            first_chunk = tl.full((), 0, tl.int64)
+            scratch_slot = tl.full((), 0, tl.int64)
 
-        acc = tl.zeros((block_out, block_dim), dtype=tl.float32)
-        edge = start
-        while edge < stop:
+        acc = tl.zeros((BLOCK_OUT, BLOCK_DIM), dtype=work)
+        edge = frag_start
+        while edge < frag_stop:
             k_start = tl.full((), 0, tl.int64)
             while k_start < total_k:
                 k_offsets = k_start + k_offsets_base
                 k_mask = k_offsets < total_k
                 in_channels = k_offsets // num_basis
                 basis_offsets = k_offsets - in_channels * num_basis
-                projected = tl.zeros((block_k, block_dim), dtype=tl.float32)
+                projected = tl.zeros((BLOCK_K, BLOCK_DIM), dtype=work)
 
                 in_degree = tl.full((), 0, tl.int64)
                 while in_degree < dim_in:
-                    feature = tl.load(
+                    feature = _load_operand(
                         features_ptr
                         + edge * feature_stride
                         + in_channels * feature_channel_stride
                         + in_degree * feature_degree_stride,
-                        mask=k_mask,
-                        other=0.0,
+                        k_mask,
+                        NEGATE_FEATURES,
+                        work,
                     )
-                    basis = tl.load(
+                    basis = _load_operand(
                         basis_ptr
                         + edge * basis_stride
                         + in_degree * basis_input_stride
                         + basis_offsets[:, None] * basis_basis_stride
                         + dim_offsets[None, :] * basis_degree_stride,
-                        mask=k_mask[:, None] & dim_mask[None, :],
-                        other=0.0,
+                        k_mask[:, None] & dim_mask[None, :],
+                        NEGATE_BASIS,
+                        work,
                     )
-                    projected += feature[:, None].to(tl.float32) * basis.to(tl.float32)
+                    projected += feature[:, None] * basis
                     in_degree += 1
 
-                radial = tl.load(
+                radial = _load_operand(
                     radial_ptr
                     + edge * weight_stride
                     + out_offsets[:, None] * weight_output_stride
                     + k_offsets[None, :] * weight_reduction_stride,
-                    mask=out_mask[:, None] & k_mask[None, :],
-                    other=0.0,
+                    out_mask[:, None] & k_mask[None, :],
+                    NEGATE_WEIGHTS,
+                    work,
                 )
-                acc += tl.dot(
-                    radial.to(tl.float32),
-                    projected,
-                    input_precision="tf32x3" if features_ptr.dtype.element_ty == tl.float16 else input_precision,
-                    out_dtype=tl.float32,
-                )
-                k_start += block_k
+                if DOUBLE:
+                    acc += tl.sum(radial[:, :, None] * projected[None, :, :], axis=1)
+                else:
+                    acc = tl.dot(
+                        radial,
+                        projected,
+                        acc,
+                        input_precision=INPUT_PRECISION,
+                        out_dtype=tl.float32,
+                    )
+                k_start += BLOCK_K
             edge += 1
 
-        if long_row_edges and slot >= out_segments:
-            tl.store(
-                adaptive_partial_ptr
-                + (output_slot * channels_out + out_offsets[:, None]) * dim_out
-                + dim_offsets[None, :],
-                acc,
-                mask=out_mask[:, None] & dim_mask[None, :] & active,
-            )
+        if SEGMENTED:
+            if active:
+                if split_row:
+                    tl.store(
+                        scratch_ptr
+                        + (scratch_slot * channels_out + out_offsets[:, None]) * dim_out
+                        + dim_offsets[None, :],
+                        acc,
+                        mask=tile_mask,
+                        cache_modifier=".cg",
+                    )
+                    tl.debug_barrier()
+                    num_frags = (row_stop - row_start) // FRAGMENT_EDGES
+                    counter_idx = first_chunk * tiles_per_row + tile_id
+                    arrived = tl.atomic_add(counters_ptr + counter_idx, 1, sem="acq_rel", scope="gpu")
+                    tl.debug_barrier()
+                    if arrived == num_frags - 1:
+                        total = tl.zeros((BLOCK_OUT, BLOCK_DIM), dtype=work)
+                        frag_k = tl.full((), 0, tl.int64)
+                        while frag_k < num_frags:
+                            read_slot = tl.where(frag_k == 0, 2 * first_chunk, 2 * (first_chunk + frag_k) + 1)
+                            part_val = tl.load(
+                                scratch_ptr
+                                + (read_slot * channels_out + out_offsets[:, None]) * dim_out
+                                + dim_offsets[None, :],
+                                mask=tile_mask,
+                                other=0.0,
+                                cache_modifier=".cg",
+                            ).to(work)
+                            total += part_val
+                            frag_k += 1
+                        tl.store(
+                            out_ptr + (row * channels_out + out_offsets[:, None]) * dim_out + dim_offsets[None, :],
+                            total,
+                            mask=tile_mask,
+                        )
+                else:
+                    tl.store(
+                        out_ptr + (row * channels_out + out_offsets[:, None]) * dim_out + dim_offsets[None, :],
+                        acc,
+                        mask=tile_mask,
+                    )
         else:
             tl.store(
-                out_ptr + (output_slot * channels_out + out_offsets[:, None]) * dim_out + dim_offsets[None, :],
+                out_ptr + (row * channels_out + out_offsets[:, None]) * dim_out + dim_offsets[None, :],
                 acc,
-                mask=out_mask[:, None] & dim_mask[None, :] & active,
+                mask=tile_mask,
             )

@@ -21,9 +21,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from operator import index
+
+import torch
+
+from oops.runtime import require_shape
+
+_INSTRUCTION_FIELDS = (
+    "degree_in",
+    "degree_out",
+    "basis_start",
+    "basis_stop",
+    "weight_start",
+    "weight_stop",
+    "input_channel_start",
+    "input_channel_stop",
+    "output_channel_start",
+    "output_channel_stop",
+)
+type _EncodedInstruction = tuple[int, int, int, int | None, int, int | None, int, int | None, int, int | None]
 
 
 @dataclass(frozen=True)
@@ -118,8 +136,93 @@ def degree_dimension(degree: int) -> int:
         >>> [degree_dimension(degree) for degree in range(3)]
         [1, 3, 5]
     """
-
     degree = index(degree)
     if degree < 0:
         raise ValueError(f"representation degree must be non-negative, got {degree}")
     return 2 * degree + 1
+
+
+@dataclass(frozen=True)
+class _TensorProductPath:
+    dim_in: int
+    dim_out: int
+    channels_in: int
+    num_basis: int
+    input_start: int
+    basis_start: int
+    weight_start: int
+    output_start: int
+    output_stop: int
+
+    @property
+    def weight_stop(self) -> int:
+        return self.weight_start + self.channels_in * self.num_basis
+
+
+def _resolve_slice(start: int, stop: int | None, size: int, name: str) -> tuple[int, int]:
+    resolved_stop = size if stop is None else stop
+    message = f"invalid {name} slice"
+    require_shape(start >= 0, message)
+    require_shape(resolved_stop >= start, message)
+    require_shape(resolved_stop <= size, message)
+    return start, resolved_stop
+
+
+def _resolve_path(
+    output_channels: int,
+    features: Sequence[int],
+    basis: Sequence[int],
+    weights: Sequence[int],
+    instruction: TensorProductInstruction,
+    basis_offset: int,
+) -> _TensorProductPath:
+    dim_in = degree_dimension(instruction.degree_in)
+    dim_out = degree_dimension(instruction.degree_out)
+    require_shape(features[-1] >= dim_in, "features last dimension is too small for instruction")
+    require_shape(basis[-3] >= dim_in, "basis input dimension is too small for instruction")
+    require_shape(basis[-1] >= dim_out, "basis output dimension is too small for instruction")
+
+    input_start, input_stop = _resolve_slice(
+        instruction.input_channel_start,
+        instruction.input_channel_stop,
+        features[-2],
+        "input channels",
+    )
+    basis_start, basis_stop = _resolve_slice(
+        instruction.basis_start,
+        instruction.basis_stop,
+        basis[-2],
+        "basis",
+    )
+    output_start, output_stop = _resolve_slice(
+        instruction.output_channel_start,
+        instruction.output_channel_stop,
+        output_channels,
+        "output channels",
+    )
+    # An empty slice may start beyond the last physical weight row.
+    require_shape(
+        output_stop <= torch.sym_max(output_start, weights[-2]),
+        "instruction output channels must select existing weight rows",
+    )
+
+    channels_in = input_stop - input_start
+    num_basis = basis_stop - basis_start
+    weight_width = channels_in * num_basis
+    weight_stop = (
+        instruction.weight_start + weight_width if instruction.weight_stop is None else instruction.weight_stop
+    )
+    weight_start, weight_stop = _resolve_slice(instruction.weight_start, weight_stop, weights[-1], "weights")
+    require_shape(weight_stop - weight_start == weight_width, "instruction weight slice must have length Cin * F")
+
+    return _TensorProductPath(
+        dim_in,
+        dim_out,
+        channels_in,
+        num_basis,
+        input_start,
+        basis_start - basis_offset,
+        weight_start,
+        output_start,
+        output_stop,
+    )

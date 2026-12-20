@@ -26,130 +26,103 @@ from torch import Tensor
 
 from oops.core._math import _ceil_div
 from oops.runtime import CUDA_MAX_GRID_X, cuda_device_context
+from oops.sparse.csr import canonical_segment_ids
 
-from ..composed import _empty_tensor_product_adjoint
-from .contraction_backward import _feature_basis_backward, _weight_backward
-
-_FEATURE_PARTIAL_BYTES = 64 << 20
+from ..adjoint import _empty_tensor_product_adjoint
+from .contraction_backward import _tensor_product_backward
 
 
 def _contraction_backward(
-    grad: Tensor,
+    upstream: Tensor,
     features: Tensor,
     basis: Tensor,
-    weights: Tensor,
+    weights: Tensor | None,
     segment_ids: Tensor | None,
     precision: str,
     needs: tuple[bool, bool, bool],
     *,
     segmented: bool,
-    block_channels: int,
-    block_input: int,
     block_output: int,
     block_reduction: int,
     block_degree: int,
-    feature_num_warps: int,
-    weight_num_warps: int,
+    num_warps: int,
+    row_offsets: Tensor | None = None,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     need_features, need_basis, need_weights = needs
+    if not (need_features or need_basis or need_weights):
+        return None, None, None
     edges, channels, input_dim = features.shape
     bases, output_dim = basis.shape[-2:]
-    outputs = weights.shape[1]
-    with cuda_device_context(features.device):
-        if not grad.numel() or not edges or channels * input_dim * bases == 0:
+    outputs = upstream.shape[1]
+    weight_shape = (edges, outputs, channels * bases)
+    dtype = features.dtype
+    double = dtype == torch.float64
+    work_dtype = torch.float64 if double else torch.float32
+    device = features.device
+
+    with cuda_device_context(device):
+        if not upstream.numel() or not edges or channels * input_dim * bases == 0:
+            if weights is None:
+                return (
+                    torch.zeros_like(features) if need_features else None,
+                    torch.zeros_like(basis) if need_basis else None,
+                    features.new_zeros(()).expand(weight_shape) if need_weights else None,
+                )
             df, db, dw = _empty_tensor_product_adjoint((features, basis, weights), needs)
             return df, db, dw
-        df = torch.empty_like(features, memory_format=torch.contiguous_format) if need_features else None
-        db = torch.empty_like(basis, memory_format=torch.contiguous_format) if need_basis else None
 
-        features, basis, weights = (value.resolve_neg() for value in (features, basis, weights))
-        grad = grad.resolve_neg()
-        grad_strides = None if grad.is_contiguous() else grad.stride()
+        if segmented:
+            assert row_offsets is not None
+            segment_ids = canonical_segment_ids(row_offsets, edges, segment_ids).resolve_neg().contiguous()
 
-        if need_features or need_basis:
-            multiple_updates = bases > 1 or output_dim > block_degree
-            partial = need_features and features.dtype != torch.float32 and multiple_updates
-            input_span = min(input_dim, block_input) if partial else input_dim
-            for first_input in range(0, input_dim, input_span):
-                last_input = min(input_dim, first_input + input_span)
-                width = last_input - first_input
-                wave_rows = max(1, _FEATURE_PARTIAL_BYTES // (channels * width * 4)) if partial else edges
-                for first in range(0, edges, wave_rows):
-                    last = min(edges, first + wave_rows)
-                    f = features[first:last, :, first_input:last_input]
-                    b = basis[first:last, first_input:last_input]
-                    w = weights[first:last]
-                    upstream = grad if segmented else grad[first:last]
-                    ids = segment_ids[first:last] if segment_ids is not None else f
-                    feature_destination = df[first:last, :, first_input:last_input] if df is not None else None
-                    gf = (
-                        torch.empty((last - first, channels, width), device=features.device, dtype=torch.float32)
-                        if partial
-                        else feature_destination if feature_destination is not None else f
-                    )
-                    gb = db[first:last, first_input:last_input] if db is not None else b
-                    programs = (last - first) * _ceil_div(width, block_input)
-                    _feature_basis_backward[(min(programs, CUDA_MAX_GRID_X),)](
-                        f,
-                        b,
-                        w,
-                        upstream,
-                        ids,
-                        gf,
-                        gb,
-                        upstream.shape[0],
-                        last - first,
-                        gf.stride(0) if need_features else 0,
-                        gf.stride(1) if need_features else 0,
-                        gb.stride(0) if need_basis else 0,
-                        *f.stride(),
-                        *b.stride(),
-                        *w.stride(),
-                        channels,
-                        width,
-                        bases,
-                        outputs,
-                        output_dim,
-                        need_features,
-                        need_basis,
-                        block_channels,
-                        block_input,
-                        block_output,
-                        block_degree,
-                        precision,
-                        segmented,
-                        grad_strides,
-                        num_warps=feature_num_warps,
-                    )
-                    if partial:
-                        assert feature_destination is not None
-                        feature_destination.copy_(gf)
-                    del gf, gb, f, b, w, upstream, ids, feature_destination
+        df_buffer = torch.zeros(features.shape, dtype=work_dtype, device=device) if need_features else features
+        db_buffer = torch.zeros(basis.shape, dtype=work_dtype, device=device) if need_basis else basis
+        dw_buffer = torch.empty(weight_shape, dtype=work_dtype, device=device) if need_weights else features
 
-        dw = torch.empty_like(weights, memory_format=torch.contiguous_format) if need_weights else None
-        if need_weights:
-            programs = edges * _ceil_div(outputs, block_output) * _ceil_div(channels * bases, block_reduction)
-            _weight_backward[(min(programs, CUDA_MAX_GRID_X),)](
-                features,
-                basis,
-                grad,
-                segment_ids if segment_ids is not None else features,
-                dw,
-                grad.shape[0],
-                edges,
-                *features.stride(),
-                *basis.stride(),
-                channels,
-                input_dim,
-                bases,
-                outputs,
-                output_dim,
-                block_output,
-                block_reduction,
-                block_degree,
-                precision,
-                segmented,
-                grad_strides,
-                num_warps=weight_num_warps,
-            )
+        read_weights = (need_features or need_basis) and weights is not None
+        weights_operand = weights if read_weights else features
+        weight_strides = weights.stride() if read_weights else (0, 0, 0)  # type: ignore[union-attr]
+        negate_weights = bool(read_weights and weights.is_neg())  # type: ignore[union-attr]
+
+        k_tiles = _ceil_div(channels * bases, block_reduction)
+        programs = edges * k_tiles
+        _tensor_product_backward[(min(programs, CUDA_MAX_GRID_X),)](
+            upstream,
+            features,
+            basis,
+            weights_operand,
+            segment_ids if segment_ids is not None else features,
+            df_buffer,
+            db_buffer,
+            dw_buffer,
+            upstream.shape[0],
+            edges,
+            *upstream.stride(),
+            *features.stride(),
+            *basis.stride(),
+            *weight_strides,
+            channels,
+            input_dim,
+            bases,
+            outputs,
+            output_dim,
+            DOUBLE=double,
+            NEGATE_UPSTREAM=upstream.is_neg(),
+            NEGATE_FEATURES=features.is_neg(),
+            NEGATE_BASIS=basis.is_neg(),
+            NEGATE_WEIGHTS=negate_weights,
+            NEED_FEATURES=need_features,
+            NEED_BASIS=need_basis,
+            NEED_WEIGHTS=need_weights,
+            SEGMENTED=segmented,
+            INPUT_PRECISION=precision,
+            BLOCK_OUT=block_output,
+            BLOCK_K=block_reduction,
+            BLOCK_DIM=block_degree,
+            num_warps=num_warps,
+        )
+
+        df = (df_buffer.to(dtype) if work_dtype != dtype else df_buffer) if need_features else None
+        db = (db_buffer.to(dtype) if work_dtype != dtype else db_buffer) if need_basis else None
+        dw = (dw_buffer.to(dtype) if work_dtype != dtype else dw_buffer) if need_weights else None
         return df, db, dw

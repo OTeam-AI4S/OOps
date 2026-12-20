@@ -19,8 +19,25 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://oops.valtech.ai/about/license-faq/>.
 
+from __future__ import annotations
+
+from dataclasses import replace
+
 from oops.core import TargetProfile, TargetSelector
 
-DENSE_NUM_WARPS_TARGETS = (TargetProfile(TargetSelector(backend="cuda", architectures=("sm80",)), 2),)
+from .generic import WEIGHTED_TENSOR_PRODUCT_FALLBACK
 
-__all__ = ["DENSE_NUM_WARPS_TARGETS"]
+_SM80 = TargetSelector(backend="cuda", architectures=("sm80",))
+WEIGHTED_TENSOR_PRODUCT_TARGETS = (
+    TargetProfile(
+        _SM80,
+        replace(
+            WEIGHTED_TENSOR_PRODUCT_FALLBACK,
+            forward_num_warps=2,
+            grad_features_basis_num_warps=2,
+            grad_radial_num_warps=2,
+        ),
+    ),
+)
+
+DENSE_NUM_WARPS_TARGETS = (TargetProfile(_SM80, 2),)
