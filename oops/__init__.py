@@ -14,6 +14,7 @@ from .atom.window.token_pair_to_atom_window_gather import token_pair_to_atom_win
 from .equivariant.clebsch_gordan import clebsch_gordan
 from .equivariant.se3_basis.se3_basis import se3_basis
 from .equivariant.spherical_harmonics.spherical_harmonics import spherical_harmonics
+from .equivariant.tensor_product.equivariant_tensor_product import equivariant_tensor_product
 from .equivariant.tensor_product.instructions import TensorProductInstruction, degree_dimension
 from .equivariant.tensor_product.weighted_tensor_product import weighted_tensor_product
 from .feedforward.transition.transition import transition
@@ -43,6 +44,7 @@ __all__ = [
     "clebsch_gordan",
     "cross_entropy",
     "degree_dimension",
+    "equivariant_tensor_product",
     "factorized_linear",
     "float32_dot_precision",
     "get_float32_dot_precision",
