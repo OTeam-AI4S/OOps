@@ -28,6 +28,7 @@ from .atom.layout import AtomTokenLayout, validate_atom_to_token
 from .atom.transfer.atom_to_token_mean import atom_to_token_mean
 from .atom.transfer.token_to_atom_broadcast import token_to_atom_broadcast
 from .atom.window.token_pair_to_atom_window_gather import token_pair_to_atom_window_gather
+from .equivariant.clebsch_gordan import clebsch_gordan
 from .equivariant.spherical_harmonics.spherical_harmonics import spherical_harmonics
 from .equivariant.tensor_product.instructions import TensorProductInstruction, degree_dimension
 from .equivariant.tensor_product.weighted_tensor_product import weighted_tensor_product
@@ -54,6 +55,7 @@ __all__ = [
     "__version__",
     "adaptive_layer_norm",
     "atom_to_token_mean",
+    "clebsch_gordan",
     "cross_entropy",
     "degree_dimension",
     "factorized_linear",
