@@ -6,9 +6,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextlib import nullcontext
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
+from torch._prims_common import is_contiguous
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from oops.runtime import (
@@ -20,11 +22,15 @@ from oops.runtime import (
     resolve_neg_for_layout,
 )
 
+from ..clebsch_gordan import _cached_clebsch_gordan
 from .adjoint import _empty_tensor_product_output
 from .autocast import _cpu_autocast_dtype
 from .instructions import TensorProductInstruction
 from .layout import _coupling_weight_trailing_ndim
 from .native_plan import _cast_projection_operand, _execute_paths, _plan_execution
+
+if TYPE_CHECKING:
+    from .plan import TensorProductPlan
 
 
 def _weighted_tensor_product_native(features: Tensor, basis: Tensor, radial_weights: Tensor) -> Tensor:
@@ -209,3 +215,93 @@ def _contract_coupling_native(
     if connection_mode == "uuu" and weights is not None:
         return output * weights.unsqueeze(-1)
     return output
+
+
+def _tensor_product_plan_native(
+    plan: TensorProductPlan,
+    left: Tensor,
+    right: Tensor,
+    weights: Tensor | None,
+    leading: tuple[int, ...],
+    *,
+    symbolic: bool = False,
+) -> Tensor:
+    r"""Pure-PyTorch ATen multi-path execution."""
+    if symbolic:
+        left = expand_to_shape(left, (*leading, left.shape[-1]), "input dimensions cannot broadcast")
+        right = expand_to_shape(right, (*leading, right.shape[-1]), "input dimensions cannot broadcast")
+        if weights is not None:
+            weights = expand_to_shape(weights, (*leading, weights.shape[-1]), "input dimensions cannot broadcast")
+    output_total_dim = plan.irreps_out.dim
+    operands = (left, right) if weights is None else (left, right, weights)
+    if not plan.instructions or output_total_dim == 0:
+        zero = torch.zeros((), device=left.device, dtype=left.dtype)
+        zero = empty_with_dependencies(zero, *operands)
+        return zero.pow(len(operands)).expand(*leading, output_total_dim).clone()
+
+    left_slices = plan.irreps_in1.slices()
+    right_slices = plan.irreps_in2.slices()
+    left_blocks = [
+        left[..., block_slice].reshape(*left.shape[:-1], mul_irrep.mul, mul_irrep.ir.dim)
+        for block_slice, mul_irrep in zip(left_slices, plan.irreps_in1, strict=True)
+    ]
+    right_blocks = [
+        right[..., block_slice].reshape(*right.shape[:-1], mul_irrep.mul, mul_irrep.ir.dim)
+        for block_slice, mul_irrep in zip(right_slices, plan.irreps_in2, strict=True)
+    ]
+    output_contributions: list[list[Tensor]] = [[] for _ in plan.irreps_out]
+
+    for instruction in plan.instructions:
+        if instruction.path_weight == 0.0 or 0 in instruction.path_shape:
+            continue
+        _, left_irrep = plan.irreps_in1[instruction.i_in1]
+        _, right_irrep = plan.irreps_in2[instruction.i_in2]
+        output_channels, output_irrep = plan.irreps_out[instruction.i_out]
+        if instruction.has_weight:
+            assert weights is not None and instruction.weight_slice is not None
+            path_weights = weights[..., instruction.weight_slice].reshape(*weights.shape[:-1], *instruction.path_shape)
+        else:
+            path_weights = None
+        coefficients = _cached_clebsch_gordan(
+            left_irrep.l,
+            right_irrep.l,
+            output_irrep.l,
+            dtype=left.dtype,
+            device=left.device,
+        )
+        coupled = _coupling_tensor_product_native(
+            left_blocks[instruction.i_in1],
+            right_blocks[instruction.i_in2],
+            coefficients,
+            connection_mode=instruction.connection_mode,
+            weights=path_weights,
+            scale=float(instruction.path_weight),
+        )
+        flattened = coupled.reshape(*coupled.shape[:-2], output_channels * output_irrep.dim).expand(
+            *leading, output_channels * output_irrep.dim
+        )
+        output_contributions[instruction.i_out].append(flattened)
+
+    output_blocks: list[Tensor] = []
+    dependency_zero: Tensor | None = None
+    for contributions, (output_channels, output_irrep) in zip(output_contributions, plan.irreps_out, strict=True):
+        width = output_channels * output_irrep.dim
+        if width == 0:
+            continue
+        if contributions:
+            accumulated = contributions[0]
+            for term in contributions[1:]:
+                accumulated = accumulated + term
+            output_blocks.append(accumulated)
+        else:
+            if dependency_zero is None:
+                zero = torch.zeros((), device=left.device, dtype=left.dtype)
+                dependency_zero = empty_with_dependencies(zero, *operands).pow(len(operands))
+            output_blocks.append(dependency_zero.expand(*leading, width))
+
+    if not output_blocks:
+        zero = torch.zeros((), device=left.device, dtype=left.dtype)
+        return empty_with_dependencies(zero, *operands).pow(len(operands)).expand(*leading, 0).clone()
+    if len(output_blocks) == 1:
+        return output_blocks[0].clone() if not is_contiguous(output_blocks[0], false_if_dde=True) else output_blocks[0]
+    return torch.cat(output_blocks, dim=-1)
