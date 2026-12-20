@@ -21,6 +21,38 @@
 
 from __future__ import annotations
 
-from oops.core import TargetProfile, TargetSelector
+from dataclasses import replace
 
-DENSE_BLOCK_IN_DIM_TARGETS = (TargetProfile(TargetSelector(backend="cuda", architectures=("sm89",)), 16),)
+from oops.core import LaunchProfile, TargetProfile, TargetSelector
+
+from ..coupling_schedule import CouplingTensorProductRule
+from .generic import (
+    COUPLING_TENSOR_PRODUCT_FALLBACK,
+    COUPLING_TENSOR_PRODUCT_SHARED_WIDE_OUTPUT,
+    COUPLING_TENSOR_PRODUCT_WIDE_CHANNELS,
+)
+
+_SM89 = TargetSelector(backend="cuda", architectures=("sm89",))
+
+DENSE_BLOCK_IN_DIM_TARGETS = (TargetProfile(_SM89, 16),)
+
+COUPLING_TENSOR_PRODUCT_TARGETS = (
+    TargetProfile(
+        _SM89,
+        LaunchProfile(
+            default=replace(COUPLING_TENSOR_PRODUCT_FALLBACK, num_warps=4, persistent_waves=24),
+            rules=(
+                CouplingTensorProductRule(
+                    replace(COUPLING_TENSOR_PRODUCT_SHARED_WIDE_OUTPUT, num_warps=4, persistent_waves=8),
+                    min_channels=16,
+                    require_shared_weights=True,
+                    max_output_channels=64,
+                ),
+                CouplingTensorProductRule(
+                    replace(COUPLING_TENSOR_PRODUCT_WIDE_CHANNELS, num_warps=4, persistent_waves=24),
+                    min_channels=65,
+                ),
+            ),
+        ),
+    ),
+)

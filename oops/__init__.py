@@ -33,6 +33,7 @@ from .equivariant.se3_basis.se3_basis import se3_basis
 from .equivariant.spherical_harmonics.spherical_harmonics import spherical_harmonics
 from .equivariant.tensor_product.equivariant_tensor_product import equivariant_tensor_product
 from .equivariant.tensor_product.instructions import TensorProductInstruction, degree_dimension
+from .equivariant.tensor_product.tensor_product import tensor_product
 from .equivariant.tensor_product.weighted_tensor_product import weighted_tensor_product
 from .feedforward.transition.transition import transition
 from .losses.cross_entropy.cross_entropy import cross_entropy
@@ -72,6 +73,7 @@ __all__ = [
     "segment_sum_csr",
     "smooth_lddt_loss",
     "spherical_harmonics",
+    "tensor_product",
     "token_pair_to_atom_window_gather",
     "token_to_atom_broadcast",
     "transition",

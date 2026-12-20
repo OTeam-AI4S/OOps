@@ -21,6 +21,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+from oops.core import LaunchProfile
+
+from ..coupling_schedule import CouplingTensorProductConfig, CouplingTensorProductRule
 from ..schedule import TensorProductConfig
 
 WEIGHTED_TENSOR_PRODUCT_FALLBACK = TensorProductConfig(
@@ -32,4 +37,25 @@ WEIGHTED_TENSOR_PRODUCT_FALLBACK = TensorProductConfig(
     forward_num_warps=4,
     grad_features_basis_num_warps=4,
     grad_radial_num_warps=4,
+)
+
+COUPLING_TENSOR_PRODUCT_FALLBACK = CouplingTensorProductConfig()
+COUPLING_TENSOR_PRODUCT_WIDE_CHANNELS = replace(COUPLING_TENSOR_PRODUCT_FALLBACK, block_left_channels=128)
+COUPLING_TENSOR_PRODUCT_SHARED_WIDE_OUTPUT = replace(
+    COUPLING_TENSOR_PRODUCT_FALLBACK,
+    block_output_channels=64,
+    persistent_waves=8,
+)
+
+COUPLING_TENSOR_PRODUCT_GENERIC_PROFILE = LaunchProfile(
+    default=COUPLING_TENSOR_PRODUCT_FALLBACK,
+    rules=(
+        CouplingTensorProductRule(
+            COUPLING_TENSOR_PRODUCT_SHARED_WIDE_OUTPUT,
+            min_channels=16,
+            require_shared_weights=True,
+            max_output_channels=64,
+        ),
+        CouplingTensorProductRule(COUPLING_TENSOR_PRODUCT_WIDE_CHANNELS, min_channels=96),
+    ),
 )
