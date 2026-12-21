@@ -25,6 +25,11 @@ import torch
 
 from oops.core import LaunchProfileDelta, TargetProfile, TargetSelector
 
+from ..chain_center_separation_schedule import (
+    ChainCenterSeparationConfig,
+    ChainCenterSeparationProblem,
+    ChainCenterSeparationRule,
+)
 from ..schedule import (
     LinearFlatBottomConfig,
     LinearFlatBottomProblem,
@@ -39,40 +44,72 @@ LINEAR_FLAT_BOTTOM_SM80_TARGETS = (
         _SM80_SELECTOR,
         LaunchProfileDelta[LinearFlatBottomProblem, LinearFlatBottomConfig](
             default=LinearFlatBottomConfig(
-                block_elements=512,
-                nd_block_elements=256,
-                target_2d_elements=512,
-                max_block_columns=256,
-                persistent_waves=6,
-                num_warps_1d=4,
-                num_warps_nd=4,
+                block_elements=256,
+                num_warps=4,
+                persistent_waves=8,
             ),
             rules=(
                 LinearFlatBottomRule(
                     config=LinearFlatBottomConfig(
                         block_elements=1024,
-                        nd_block_elements=512,
-                        target_2d_elements=1024,
-                        max_block_columns=512,
-                        persistent_waves=6,
-                        num_warps_1d=8,
-                        num_warps_nd=4,
+                        num_warps=8,
+                        persistent_waves=16,
                     ),
                     min_elements=1 << 17,
+                    backward=False,
+                    dtypes=FAST_FLOAT_DTYPES,
+                ),
+                LinearFlatBottomRule(
+                    config=LinearFlatBottomConfig(
+                        block_elements=1024,
+                        num_warps=8,
+                        persistent_waves=16,
+                    ),
+                    min_elements=1 << 17,
+                    max_rank=1,
+                    backward=True,
+                    dtypes=FAST_FLOAT_DTYPES,
+                ),
+                LinearFlatBottomRule(
+                    config=LinearFlatBottomConfig(
+                        block_elements=256,
+                        num_warps=4,
+                        persistent_waves=8,
+                    ),
+                    min_elements=1 << 17,
+                    backward=True,
                     dtypes=FAST_FLOAT_DTYPES,
                 ),
                 LinearFlatBottomRule(
                     config=LinearFlatBottomConfig(
                         block_elements=512,
-                        nd_block_elements=256,
-                        target_2d_elements=512,
-                        max_block_columns=256,
-                        persistent_waves=6,
-                        num_warps_1d=8,
-                        num_warps_nd=4,
+                        num_warps=8,
+                        persistent_waves=8,
                     ),
                     min_elements=1 << 17,
                     dtypes=(torch.float64,),
+                ),
+            ),
+        ),
+    ),
+)
+
+CHAIN_CENTER_SEPARATION_SM80_TARGETS = (
+    TargetProfile(
+        _SM80_SELECTOR,
+        LaunchProfileDelta[ChainCenterSeparationProblem, ChainCenterSeparationConfig](
+            rules=(
+                ChainCenterSeparationRule(
+                    config=ChainCenterSeparationConfig(
+                        block_atoms=256,
+                        block_scatter=512,
+                        max_block_pairs=512,
+                        atom_warps=4,
+                        scatter_warps=8,
+                        persistent_waves=8,
+                    ),
+                    min_batch_atoms=1 << 16,
+                    dtypes=FAST_FLOAT_DTYPES,
                 ),
             ),
         ),

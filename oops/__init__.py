@@ -49,6 +49,7 @@ from .geometry.alignment.affine_gap_alignment import affine_gap_alignment
 from .geometry.knn.masked_knn import masked_knn
 from .geometry.lddt.inter_residue_lddt_counts import inter_residue_lddt_counts
 from .geometry.norm.smoothed_vector_norm import smoothed_vector_norm
+from .geometry.potential.chain_center_separation import chain_center_separation
 from .geometry.potential.linear_flat_bottom_derivative import linear_flat_bottom_derivative
 from .geometry.potential.linear_flat_bottom_energy import linear_flat_bottom_energy
 from .geometry.search.gdt_paths import gdt_paths
@@ -92,6 +93,7 @@ __all__ = [
     "affine_gap_alignment",
     "atom_to_token_mean",
     "categorical_msa_projection",
+    "chain_center_separation",
     "clebsch_gordan",
     "cross_entropy",
     "degree_dimension",
