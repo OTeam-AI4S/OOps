@@ -30,7 +30,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from oops.runtime import is_compiling, plain_tensor_call, resolve_neg_for_layout
+from oops.runtime import is_compiling, plain_tensor_call, resolve_neg_for_layout, unsupported
 from oops.runtime.capture import copy_cpu_geometry_to_cuda, needs_capture_safe_copy
 
 from .instructions import (
@@ -98,6 +98,8 @@ def _plan_execution(features, basis, weights, instructions, output_channels, *, 
 
 
 def _execute_paths(output_shape, features, basis, weights, blocks, runs, chunk_rows) -> Tensor:
+    if features.is_cuda:
+        raise unsupported("equivariant_tensor_product", "native PyTorch execution is restricted to CPU")
     leading_shape = output_shape[:-2]
     rows = prod(leading_shape)
     if rows <= chunk_rows:
@@ -131,16 +133,16 @@ def _evaluate_blocks(output_shape, features, basis, weights, blocks, runs) -> Te
     indices = [0] * len(values)
     pieces = []
     for start, stop, active in runs:
-        piece: Tensor | None = None
+        value = None
         for index in active:
             local = values[index][indices[index]]
             indices[index] += 1
             if local.shape[-1] < output_shape[-1]:
                 local = F.pad(local, (0, output_shape[-1] - local.shape[-1]))
-            piece = local if piece is None else piece + local
-        if piece is None:
-            piece = reference.new_zeros((*output_shape[:-2], stop - start, output_shape[-1]))
-        pieces.append(piece)
+            value = local if value is None else value + local
+        if value is None:
+            value = reference.new_zeros((*output_shape[:-2], stop - start, output_shape[-1]))
+        pieces.append(value)
     return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=-2)
 
 

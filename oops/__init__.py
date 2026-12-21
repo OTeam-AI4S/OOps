@@ -35,6 +35,7 @@ from .equivariant.tensor_product.equivariant_tensor_product import equivariant_t
 from .equivariant.tensor_product.instructions import TensorProductInstruction, degree_dimension
 from .equivariant.tensor_product.tensor_product import tensor_product
 from .equivariant.tensor_product.weighted_tensor_product import weighted_tensor_product
+from .equivariant.tensor_product.weighted_tensor_product_csr_sum import weighted_tensor_product_csr_sum
 from .feedforward.transition.transition import transition
 from .losses.cross_entropy.cross_entropy import cross_entropy
 from .losses.smooth_lddt.smooth_lddt_loss import smooth_lddt_loss
@@ -80,4 +81,5 @@ __all__ = [
     "validate_atom_to_token",
     "validate_csr_metadata",
     "weighted_tensor_product",
+    "weighted_tensor_product_csr_sum",
 ]
