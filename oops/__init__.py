@@ -49,6 +49,8 @@ from .geometry.alignment.affine_gap_alignment import affine_gap_alignment
 from .geometry.knn.masked_knn import masked_knn
 from .geometry.lddt.inter_residue_lddt_counts import inter_residue_lddt_counts
 from .geometry.norm.smoothed_vector_norm import smoothed_vector_norm
+from .geometry.potential.linear_flat_bottom_derivative import linear_flat_bottom_derivative
+from .geometry.potential.linear_flat_bottom_energy import linear_flat_bottom_energy
 from .geometry.search.gdt_paths import gdt_paths
 from .geometry.search.tm_fit_weights import tm_fit_weights
 from .geometry.search.tm_search import tm_search
@@ -105,6 +107,8 @@ __all__ = [
     "indexed_sum",
     "inter_residue_lddt_counts",
     "layer_norm",
+    "linear_flat_bottom_derivative",
+    "linear_flat_bottom_energy",
     "masked_knn",
     "moe_combine",
     "moe_dispatch",
