@@ -46,6 +46,7 @@ from .feedforward.swiglu.grouped_swiglu import grouped_swiglu
 from .feedforward.swiglu.swiglu import swiglu
 from .feedforward.transition.transition import transition
 from .geometry.alignment.affine_gap_alignment import affine_gap_alignment
+from .geometry.dihedral.indexed_signed_dihedral import indexed_signed_dihedral, indexed_signed_dihedral_with_gradient
 from .geometry.distance.indexed_distance import indexed_distance, indexed_distance_with_gradient
 from .geometry.knn.masked_knn import masked_knn
 from .geometry.lddt.inter_residue_lddt_counts import inter_residue_lddt_counts
@@ -109,6 +110,8 @@ __all__ = [
     "grouped_swiglu",
     "indexed_distance",
     "indexed_distance_with_gradient",
+    "indexed_signed_dihedral",
+    "indexed_signed_dihedral_with_gradient",
     "indexed_sum",
     "inter_residue_lddt_counts",
     "layer_norm",
